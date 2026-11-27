@@ -139,11 +139,25 @@ int serve_http(const Store& store, const std::string& host, int port) {
     httplib::Server server;
 
     auto list_at = [&store](const httplib::Request& req, httplib::Response& res, const Located& loc) {
-        auto listed = store.list(caller_from(req), loc.mount, loc.path, req.get_param_value("glob"));
+        std::size_t limit = 0;
+        if (req.has_param("limit")) {
+            try {
+                const auto raw = std::stoll(req.get_param_value("limit"));
+                if (raw > 0)
+                    limit = static_cast<std::size_t>(raw);
+            } catch (...) {
+            }
+        }
+        auto listed = store.list(caller_from(req), loc.mount, loc.path, req.get_param_value("glob"),
+                                 limit, req.get_param_value("after"));
         if (listed.error) return send_error(res, listed.error);
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& node : listed.entries) arr.push_back(node_json(node));
-        send_json(res, 200, arr);
+        if (listed.next.empty()) {
+            send_json(res, 200, arr);
+            return;
+        }
+        send_json(res, 200, {{"entries", std::move(arr)}, {"next", listed.next}});
     };
     auto read_at = [&store](const httplib::Request& req, httplib::Response& res, const Located& loc, bool as_attachment) {
         auto rd = store.read(caller_from(req), loc.mount, loc.path, {});

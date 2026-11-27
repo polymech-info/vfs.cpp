@@ -8,8 +8,25 @@
 #include <cmath>
 #include <cstdlib>
 #include <cctype>
+#include <cerrno>
 #include <fstream>
+#include <limits>
+#include <mutex>
+#include <random>
 #include <set>
+#include <system_error>
+#include <unordered_map>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace pm::vfs {
 namespace {
@@ -68,7 +85,114 @@ std::string norm_generic(const fs::path& p) {
 bool inside_root(const fs::path& root, const fs::path& candidate) {
     const auto r = norm_generic(root);
     const auto c = norm_generic(candidate);
-    return c == r || c.rfind(r + "/", 0) == 0;
+    if (r.empty() || c.empty())
+        return false;
+    if (c == r)
+        return true;
+    // POSIX filesystem root: every absolute path is a descendant.
+    if (r == "/")
+        return !c.empty() && c.front() == '/';
+    if (r.back() == '/')
+        return c.size() > r.size() && c.compare(0, r.size(), r) == 0;
+    return c.size() > r.size() && c.compare(0, r.size(), r) == 0 && c[r.size()] == '/';
+}
+
+/// Single path component for dynamic user/home mounts (no traversal).
+bool user_id_component_ok(std::string_view uid) noexcept
+{
+    if (uid.empty() || uid.size() > 128 || uid == "." || uid == "..")
+        return false;
+    for (unsigned char c : uid) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.';
+        if (!ok)
+            return false;
+    }
+    if (uid.find('/') != std::string_view::npos || uid.find('\\') != std::string_view::npos)
+        return false;
+    return true;
+}
+
+Error stop_error(OperationContext::Stop reason)
+{
+    if (reason == OperationContext::Stop::Cancelled)
+        return Error::make("ECANCELLED", "Cancelled");
+    return Error::make("EGRANT", "the grant changed");
+}
+
+bool entry_is_symlink(const fs::path& p, std::error_code& ec)
+{
+    ec.clear();
+    const auto st = fs::symlink_status(p, ec);
+    if (ec)
+        return false;
+    return fs::is_symlink(st);
+}
+
+/// Create an empty file only if it does not exist (no truncate race).
+bool create_new_empty_file(const fs::path& path, std::error_code& ec)
+{
+    ec.clear();
+#if defined(_WIN32)
+    const HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS)
+            ec = std::make_error_code(std::errc::file_exists);
+        else
+            ec = std::error_code(static_cast<int>(err), std::system_category());
+        return false;
+    }
+    CloseHandle(h);
+    return true;
+#else
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (fd < 0) {
+        ec = std::error_code(errno, std::generic_category());
+        return false;
+    }
+    ::close(fd);
+    return true;
+#endif
+}
+
+/// Rename that fails if the destination already exists (no silent replace).
+bool rename_noreplace(const fs::path& from, const fs::path& to, std::error_code& ec)
+{
+    ec.clear();
+#if defined(_WIN32)
+    if (MoveFileExW(from.c_str(), to.c_str(), 0))
+        return true;
+    const DWORD err = GetLastError();
+    if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)
+        ec = std::make_error_code(std::errc::file_exists);
+    else if (err == ERROR_NOT_SAME_DEVICE)
+        ec = std::make_error_code(std::errc::cross_device_link);
+    else
+        ec = std::error_code(static_cast<int>(err), std::system_category());
+    return false;
+#else
+    // Best-effort no-replace: refuse when the destination exists, then rename.
+    struct stat st {};
+    if (::lstat(to.c_str(), &st) == 0) {
+        ec = std::make_error_code(std::errc::file_exists);
+        return false;
+    }
+    if (errno != ENOENT) {
+        ec = std::error_code(errno, std::generic_category());
+        return false;
+    }
+    if (::rename(from.c_str(), to.c_str()) == 0)
+        return true;
+    ec = std::error_code(errno, std::generic_category());
+    return false;
+#endif
+}
+
+bool is_physical_mount_root(const fs::path& mount_root, const fs::path& abs)
+{
+    return norm_generic(mount_root) == norm_generic(abs);
 }
 
 std::string trim_slashes(std::string s) {
@@ -136,11 +260,25 @@ Node make_node(const std::string& rel, const fs::path& abs) {
     n.parent = parent_of(rel);
     std::error_code ec;
     const auto st = fs::symlink_status(abs, ec);
-    const bool dir = !ec && (fs::is_directory(st) || (fs::is_symlink(st) && fs::is_directory(abs)));
+    if (ec) {
+        n.type = "file";
+        n.mime = mime_for(n.name, false);
+        return n;
+    }
+    if (fs::is_symlink(st)) {
+        n.type = "file";
+        n.mime = "inode/symlink";
+        n.mtime = mtime_ms(abs);
+        return n;
+    }
+    const bool dir = fs::is_directory(st);
     n.type = dir ? "dir" : "file";
     n.mime = mime_for(n.name, dir);
-    if (!dir && !ec && fs::is_regular_file(fs::status(abs, ec)))
-        n.size = static_cast<std::uint64_t>(fs::file_size(abs, ec));
+    if (!dir && fs::is_regular_file(st)) {
+        const auto sz = fs::file_size(abs, ec);
+        if (!ec)
+            n.size = static_cast<std::uint64_t>(sz);
+    }
     n.mtime = mtime_ms(abs);
     return n;
 }
@@ -194,14 +332,35 @@ bool ignored_by(const std::vector<std::string>& patterns, const std::string& rel
     return false;
 }
 
-std::uint64_t folder_bytes(const fs::path& root, const std::vector<std::string>& skip_rels) {
-    if (!fs::exists(root)) return 0;
-    std::uint64_t total = 0;
+struct FolderBytes {
+    std::uint64_t bytes = 0;
+    bool ok = true;
+};
+
+FolderBytes folder_bytes(const fs::path& root, const std::vector<std::string>& skip_rels) {
+    FolderBytes out;
     std::error_code ec;
+    if (!fs::exists(root, ec)) {
+        if (ec && ec != std::errc::no_such_file_or_directory)
+            out.ok = false;
+        return out;
+    }
     for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
-         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) {
+            // Permission-denied skips are intentional; other walk errors fail closed.
+            if (ec == std::errc::permission_denied) {
+                ec.clear();
+                continue;
+            }
+            out.ok = false;
+            return out;
+        }
         const auto rel = media::path::path_to_generic_utf8(fs::relative(it->path(), root, ec));
-        if (ec) continue;
+        if (ec) {
+            out.ok = false;
+            return out;
+        }
         bool skip = false;
         for (const auto& s : skip_rels) {
             if (rel == s || rel.rfind(s + "/", 0) == 0) {
@@ -213,10 +372,71 @@ std::uint64_t folder_bytes(const fs::path& root, const std::vector<std::string>&
             it.disable_recursion_pending();
             continue;
         }
-        if (it->is_regular_file(ec))
-            total += static_cast<std::uint64_t>(it->file_size(ec));
+        if (it->is_symlink(ec))
+            continue;
+        if (ec) {
+            out.ok = false;
+            return out;
+        }
+        if (it->is_regular_file(ec)) {
+            const auto sz = it->file_size(ec);
+            if (ec) {
+                out.ok = false;
+                return out;
+            }
+            out.bytes += static_cast<std::uint64_t>(sz);
+        } else if (ec) {
+            out.ok = false;
+            return out;
+        }
     }
-    return total;
+    return out;
+}
+
+FolderBytes entry_bytes(const fs::path& abs) {
+    FolderBytes out;
+    std::error_code ec;
+    const auto st = fs::symlink_status(abs, ec);
+    if (ec) {
+        out.ok = false;
+        return out;
+    }
+    if (fs::is_symlink(st) || fs::is_regular_file(st)) {
+        const auto sz = fs::file_size(abs, ec);
+        if (ec && !fs::is_symlink(st)) {
+            out.ok = false;
+            return out;
+        }
+        out.bytes = ec ? 0 : static_cast<std::uint64_t>(sz);
+        return out;
+    }
+    if (fs::is_directory(st))
+        return folder_bytes(abs, {});
+    return out;
+}
+
+std::mutex& quota_reserve_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<std::string, std::uint64_t>& quota_reservations() {
+    static std::unordered_map<std::string, std::uint64_t> map;
+    return map;
+}
+
+void release_quota_reservation(const std::string& owner, std::uint64_t bytes) {
+    if (owner.empty() || bytes == 0)
+        return;
+    std::lock_guard<std::mutex> lock(quota_reserve_mutex());
+    auto& map = quota_reservations();
+    auto it = map.find(owner);
+    if (it == map.end())
+        return;
+    if (it->second <= bytes)
+        map.erase(it);
+    else
+        it->second -= bytes;
 }
 
 std::string env_or(const char* key) {
@@ -243,16 +463,17 @@ QuotaConfig quota_config_from_env() {
 }
 
 bool would_exceed_quota(std::uint64_t used, std::uint64_t incoming, std::uint64_t limit, std::uint64_t replacing) {
-    if (limit == 0) return false;
-    if (incoming <= replacing) return false;
-    const auto delta = incoming - replacing;
-    return used + delta > limit;
+    if (limit == 0 || incoming <= replacing)
+        return false;
+    const auto growth = incoming - replacing;
+    return used >= limit || growth > (limit - used);
 }
 
 bool is_home_quota_target(std::string_view mount, std::string_view user_id, bool is_bind) {
-    if (is_bind) return false;
-    if (user_id.empty()) return false;
-    return mount == "home";
+    // Bind targets store bytes on another mount; they are not the home ledger.
+    if (is_bind || user_id.empty())
+        return false;
+    return mount == "home" || media::strutil::starts_with_ascii_ci(mount, "user:") || is_uuid(mount);
 }
 
 bool is_default_admin_id(std::string_view user_id) {
@@ -270,28 +491,144 @@ const Mount* Store::find_mount(std::string_view name) const {
     return nullptr;
 }
 
-std::filesystem::path Store::jail(const fs::path& root, std::string_view rel, Error& err) const {
+std::filesystem::path Store::jail(const fs::path& root, std::string_view rel, Error& err,
+                                  bool allow_final_symlink, bool allow_missing) const
+{
     const auto clean = sanitize_subpath(rel, err);
-    if (err) return {};
+    if (err)
+        return {};
     if (path_excluded(clean)) {
         err = Error::make("EACCES", "Forbidden");
         return {};
     }
-    fs::path joined = clean.empty() ? root : root / fs::path(clean);
     std::error_code ec;
-    fs::path canon;
-    if (fs::exists(joined, ec)) {
-        canon = fs::weakly_canonical(joined, ec);
-    } else {
-        const auto parent = joined.parent_path();
-        auto parent_canon = fs::weakly_canonical(parent.empty() ? root : parent, ec);
-        canon = clean.empty() ? parent_canon : parent_canon / joined.filename();
+    fs::path cur = fs::weakly_canonical(root, ec);
+    if (ec || cur.empty()) {
+        // New home directories may not exist until the first write.
+        auto abs_root = fs::absolute(root, ec);
+        if (ec || abs_root.empty()) {
+            err = Error::make("EIO", ec ? ec.message() : "mount root is invalid");
+            return {};
+        }
+        abs_root = abs_root.lexically_normal();
+        const auto parent = abs_root.parent_path();
+        auto parent_canon = fs::weakly_canonical(parent, ec);
+        if (ec || parent_canon.empty()) {
+            err = Error::make("EIO", ec ? ec.message() : "mount root is invalid");
+            return {};
+        }
+        cur = parent_canon / abs_root.filename();
+        if (cur.filename() != abs_root.filename() || !inside_root(parent_canon, cur)) {
+            err = Error::make("EFORBIDDEN", "path escapes mount root");
+            return {};
+        }
     }
-    if (!inside_root(root, canon)) {
-        err = Error::make("EFORBIDDEN", "path escapes mount root");
-        return {};
+    const fs::path trusted_root = cur;
+    if (clean.empty())
+        return trusted_root;
+
+    std::size_t i = 0;
+    while (i < clean.size()) {
+        const auto slash = clean.find('/', i);
+        const auto end = slash == std::string::npos ? clean.size() : slash;
+        const auto part = clean.substr(i, end - i);
+        const bool last = end == clean.size();
+        const fs::path next = cur / fs::path(part);
+        const auto st = fs::symlink_status(next, ec);
+        if (ec) {
+            if (ec == std::errc::no_such_file_or_directory) {
+                if (!last && !allow_missing) {
+                    err = Error::make("ENOENT", "Not found");
+                    return {};
+                }
+                std::error_code parent_ec;
+                const auto parent_st = fs::symlink_status(cur, parent_ec);
+                if (parent_ec == std::errc::no_such_file_or_directory) {
+                    // Parent also missing: nested create under a pending path, or
+                    // the mount root itself before the first write.
+                    if (!allow_missing && cur != trusted_root) {
+                        err = Error::make("ENOENT", "Not found");
+                        return {};
+                    }
+                    if (!inside_root(trusted_root, next)
+                        && norm_generic(trusted_root) != norm_generic(next)) {
+                        err = Error::make("EFORBIDDEN", "path escapes mount root");
+                        return {};
+                    }
+                    if (last)
+                        return next;
+                    cur = next;
+                    i = end + 1;
+                    continue;
+                }
+                if (parent_ec || !fs::is_directory(parent_st) || fs::is_symlink(parent_st)) {
+                    err = Error::make(parent_ec ? "EIO" : "ENOTDIR",
+                                      parent_ec ? parent_ec.message() : "Not a directory");
+                    return {};
+                }
+                if (!inside_root(trusted_root, cur)) {
+                    err = Error::make("EFORBIDDEN", "path escapes mount root");
+                    return {};
+                }
+                if (last)
+                    return next;
+                // Nested create: keep walking lexically under the mount root.
+                cur = next;
+                i = end + 1;
+                continue;
+            }
+            err = Error::make("EIO", ec.message());
+            return {};
+        }
+        if (fs::is_symlink(st)) {
+            if (!(allow_final_symlink && last)) {
+                err = Error::make("ELOOP", "symbolic links are not allowed");
+                return {};
+            }
+            if (!inside_root(trusted_root, cur)) {
+                err = Error::make("EFORBIDDEN", "path escapes mount root");
+                return {};
+            }
+            return next;
+        }
+        if (last) {
+            if (!inside_root(trusted_root, next) && norm_generic(trusted_root) != norm_generic(next)) {
+                // Resolve real directories without following a final file.
+                if (fs::is_directory(st)) {
+                    auto canon = fs::weakly_canonical(next, ec);
+                    if (ec || !inside_root(trusted_root, canon)) {
+                        err = Error::make("EFORBIDDEN", "path escapes mount root");
+                        return {};
+                    }
+                    return canon;
+                }
+                if (!inside_root(trusted_root, cur)) {
+                    err = Error::make("EFORBIDDEN", "path escapes mount root");
+                    return {};
+                }
+                return next;
+            }
+            if (fs::is_directory(st)) {
+                auto canon = fs::weakly_canonical(next, ec);
+                if (!ec)
+                    return canon;
+            }
+            return next;
+        }
+        if (!fs::is_directory(st)) {
+            err = Error::make("ENOTDIR", "Not a directory");
+            return {};
+        }
+        auto canon = fs::weakly_canonical(next, ec);
+        if (ec || !inside_root(trusted_root, canon)) {
+            err = Error::make(ec ? "EIO" : "EFORBIDDEN",
+                              ec ? ec.message() : "path escapes mount root");
+            return {};
+        }
+        cur = std::move(canon);
+        i = end + 1;
     }
-    return canon;
+    return cur;
 }
 
 Store::Resolved Store::resolve(const Caller& caller, std::string_view mount_name, std::string_view subpath,
@@ -308,19 +645,31 @@ Store::Resolved Store::resolve(const Caller& caller, std::string_view mount_name
     Mount host;
     std::string host_name(mount_name);
     if (named) {
+        // Internal account root is not externally browsable unless marked public
+        // or the caller is the default admin.
+        if (named->name == "root" && !named->is_public && !is_default_admin_id(caller.user_id)) {
+            err = Error::make("EACCES", "Forbidden");
+            return {};
+        }
         host = *named;
     } else if (mount_name == "home" || media::strutil::starts_with_ascii_ci(mount_name, "user:") || is_uuid(mount_name)) {
-        if (caller.user_id.empty() && mount_name == "home") {
+        if (caller.user_id.empty()) {
             err = Error::make("auth_required", "home mount requires authentication");
             err.status = 401;
             return {};
         }
         std::string uid = caller.user_id;
-        if (media::strutil::starts_with_ascii_ci(mount_name, "user:")) uid = std::string(mount_name.substr(5));
-        else if (is_uuid(mount_name)) uid = std::string(mount_name);
-        if (uid.empty()) {
-            err = Error::make("auth_required", "home mount requires authentication");
-            err.status = 401;
+        if (media::strutil::starts_with_ascii_ci(mount_name, "user:"))
+            uid = std::string(mount_name.substr(5));
+        else if (is_uuid(mount_name))
+            uid = std::string(mount_name);
+        if (!user_id_component_ok(uid)) {
+            err = Error::make("EINVAL", "invalid user id");
+            return {};
+        }
+        // Cross-user access requires an explicit admin identity.
+        if (uid != caller.user_id && !is_default_admin_id(caller.user_id)) {
+            err = Error::make("EACCES", "Forbidden");
             return {};
         }
         const Mount* root = find_mount("root");
@@ -330,7 +679,18 @@ Store::Resolved Store::resolve(const Caller& caller, std::string_view mount_name
         }
         host = *root;
         host.name = host_name;
-        host.root = root->root / uid;
+        host.root = root->root / fs::path(uid);
+        if (!inside_root(root->root, host.root) && norm_generic(root->root / uid) != norm_generic(host.root)) {
+            // Derived user root must stay under the configured account root.
+            std::error_code ec;
+            const auto parent = fs::weakly_canonical(root->root, ec);
+            const auto child = parent / uid;
+            if (ec || !inside_root(parent, child)) {
+                err = Error::make("EFORBIDDEN", "user root escapes account root");
+                return {};
+            }
+            host.root = child;
+        }
         owner = uid;
     } else {
         err = Error::make("ENOENT", "Mount '" + std::string(mount_name) + "' not found");
@@ -352,12 +712,16 @@ Store::Resolved Store::resolve(const Caller& caller, std::string_view mount_name
         for (const auto& b : binds_) {
             if (b.target_mount != current_mount) continue;
             const auto bind_path = trim_slashes(b.target_path);
-            if (current_sub == bind_path || current_sub.rfind(bind_path + "/", 0) == 0) {
-                if (!have || bind_path.size() > best_len) {
-                    best = &b;
-                    best_len = bind_path.size();
-                    have = true;
-                }
+            // Empty target path binds the whole mount (including descendants).
+            const bool match = bind_path.empty()
+                || current_sub == bind_path
+                || current_sub.rfind(bind_path + "/", 0) == 0;
+            if (!match)
+                continue;
+            if (!have || bind_path.size() > best_len) {
+                best = &b;
+                best_len = bind_path.size();
+                have = true;
             }
         }
         if (!best) break;
@@ -375,13 +739,26 @@ Store::Resolved Store::resolve(const Caller& caller, std::string_view mount_name
         std::string src_owner = current_owner;
         if (best->source_mount == "home" || media::strutil::starts_with_ascii_ci(best->source_mount, "user:")) {
             std::string uid = best->source_mount == "home" ? current_owner : best->source_mount.substr(5);
+            if (!user_id_component_ok(uid)) {
+                err = Error::make("EINVAL", "invalid bind source user id");
+                return {};
+            }
+            if (uid != caller.user_id && !is_default_admin_id(caller.user_id)
+                && uid != current_owner) {
+                err = Error::make("EACCES", "Forbidden");
+                return {};
+            }
             const Mount* root = find_mount("root");
-            if (!root || uid.empty()) {
+            if (!root) {
                 err = Error::make("ENOENT", "Bind source mount not found: " + best->source_mount);
                 return {};
             }
             src_mount = *root;
-            src_mount.root = root->root / uid;
+            src_mount.root = root->root / fs::path(uid);
+            if (!inside_root(root->root, src_mount.root)) {
+                err = Error::make("EFORBIDDEN", "bind source escapes account root");
+                return {};
+            }
             src_mount.name = best->source_mount;
             src = &src_mount;
             src_owner = uid;
@@ -395,7 +772,13 @@ Store::Resolved Store::resolve(const Caller& caller, std::string_view mount_name
             src = &src_mount;
         }
         const auto bind_path = trim_slashes(best->target_path);
-        std::string remaining = current_sub.size() == bind_path.size() ? std::string{} : current_sub.substr(bind_path.size() + 1);
+        std::string remaining;
+        if (bind_path.empty())
+            remaining = current_sub;
+        else if (current_sub.size() == bind_path.size())
+            remaining.clear();
+        else
+            remaining = current_sub.substr(bind_path.size() + 1);
         current_sub = join_rel2(best->source_subpath, remaining);
         current = src_mount;
         current_mount = best->source_mount;
@@ -413,6 +796,7 @@ Store::Resolved Store::resolve(const Caller& caller, std::string_view mount_name
     out.mount = current;
     out.mount_name = current_mount;
     out.rel = current_sub;
+    out.virtual_rel = sub;
     out.owner_id = current_owner.empty() ? caller.user_id : current_owner;
     out.is_bind = is_bind;
     out.readonly = readonly;
@@ -420,22 +804,79 @@ Store::Resolved Store::resolve(const Caller& caller, std::string_view mount_name
     return out;
 }
 
-bool Store::quota_blocks(const Caller& caller, const Resolved& resolved, std::uint64_t incoming,
-                         std::uint64_t replacing) const {
-    if (!is_home_quota_target(resolved.requested_mount, caller.user_id, resolved.is_bind)) return false;
-    if (is_default_admin_id(caller.user_id)) return false;
+Store::QuotaHold::QuotaHold(QuotaHold&& other) noexcept
+    : owner(std::move(other.owner)), bytes(other.bytes)
+{
+    other.bytes = 0;
+}
+
+Store::QuotaHold& Store::QuotaHold::operator=(QuotaHold&& other) noexcept {
+    if (this == &other)
+        return *this;
+    release();
+    owner = std::move(other.owner);
+    bytes = other.bytes;
+    other.bytes = 0;
+    return *this;
+}
+
+Store::QuotaHold::~QuotaHold() {
+    release();
+}
+
+void Store::QuotaHold::release() {
+    if (bytes == 0)
+        return;
+    release_quota_reservation(owner, bytes);
+    bytes = 0;
+    owner.clear();
+}
+
+Error Store::check_quota(const Caller& caller, const Resolved& resolved, std::uint64_t incoming,
+                         std::uint64_t replacing, QuotaHold* reserve_out) const {
+    const std::string owner = resolved.owner_id.empty() ? caller.user_id : resolved.owner_id;
+    if (!user_id_component_ok(owner))
+        return Error::ok();
+    if (!is_home_quota_target(resolved.requested_mount, owner, resolved.is_bind)
+        && !is_home_quota_target(resolved.mount_name, owner, resolved.is_bind))
+        return Error::ok();
+    if (is_default_admin_id(owner) || is_default_admin_id(caller.user_id))
+        return Error::ok();
     const auto cfg = quota_config_from_env();
-    if (cfg.unlimited) return false;
+    if (cfg.unlimited)
+        return Error::ok();
     std::vector<std::string> skip;
     for (const auto& b : binds_) {
-        if (b.target_mount == "home") skip.push_back(trim_slashes(b.target_path));
+        if (b.target_mount == "home" || b.target_mount == owner
+            || media::strutil::starts_with_ascii_ci(b.target_mount, "user:"))
+            skip.push_back(trim_slashes(b.target_path));
     }
-    const auto home_root = resolved.is_bind ? fs::path{} : resolved.mount.root;
-    // Quota is counted on the caller's home directory, not on a bind source.
+    // Quota follows the storage owner, not the URI used to reach the bytes.
     const Mount* root = find_mount("root");
-    fs::path measure = root ? root->root / caller.user_id : home_root;
-    const auto used = folder_bytes(measure, skip);
-    return would_exceed_quota(used, incoming, cfg.default_bytes, replacing);
+    if (!root)
+        return Error::make("EIO", "quota root is unavailable");
+    const fs::path measure = root->root / fs::path(owner);
+    const auto measured = folder_bytes(measure, skip);
+    if (!measured.ok)
+        return Error::make("EIO", "quota usage is unavailable");
+    const std::uint64_t growth =
+        (incoming > replacing) ? (incoming - replacing) : 0;
+    {
+        std::lock_guard<std::mutex> lock(quota_reserve_mutex());
+        const std::uint64_t reserved = [&]() -> std::uint64_t {
+            const auto it = quota_reservations().find(owner);
+            return it == quota_reservations().end() ? 0 : it->second;
+        }();
+        if (would_exceed_quota(measured.bytes + reserved, incoming, cfg.default_bytes, replacing))
+            return Error::make("EDQUOT", "Quota exceeded");
+        if (reserve_out && growth > 0) {
+            quota_reservations()[owner] = reserved + growth;
+            reserve_out->release();
+            reserve_out->owner = owner;
+            reserve_out->bytes = growth;
+        }
+    }
+    return Error::ok();
 }
 
 std::vector<MountInfo> Store::mounts() const {
@@ -446,7 +887,7 @@ std::vector<MountInfo> Store::mounts() const {
 }
 
 ListResult Store::list(const Caller& caller, std::string_view mount, std::string_view subpath,
-                       std::string_view glob) const {
+                       std::string_view glob, std::size_t limit, std::string_view after) const {
     ListResult result;
     Error err;
     auto resolved = resolve(caller, mount, subpath, false, err);
@@ -460,47 +901,66 @@ ListResult Store::list(const Caller& caller, std::string_view mount, std::string
         return result;
     }
     std::error_code ec;
-    if (!fs::exists(abs, ec)) {
-        result.error = Error::make("ENOENT", "Not found");
+    const auto dir_st = fs::symlink_status(abs, ec);
+    if (ec) {
+        result.error = Error::make(ec == std::errc::no_such_file_or_directory ? "ENOENT" : "EIO",
+                                   ec == std::errc::no_such_file_or_directory ? "Not found" : ec.message());
         return result;
     }
-    if (!fs::is_directory(abs, ec)) {
+    if (fs::is_symlink(dir_st)) {
+        result.error = Error::make("ELOOP", "symbolic links are not allowed");
+        return result;
+    }
+    if (!fs::is_directory(dir_st)) {
         result.error = Error::make("ENOTDIR", "Not found");
         return result;
     }
-    const auto patterns = gitignore_patterns(resolved.mount.root, abs);
-    for (const auto& entry : fs::directory_iterator(abs, ec)) {
-        const auto name = media::path::path_to_utf8(entry.path().filename());
-        if (is_excluded_name(name)) continue;
-        const auto rel = join_rel2(resolved.rel, name);
+    // Ordinary browsing does not apply .gitignore (that stays for indexing hosts).
+    // Security exclusions still hide sensitive names.
+    for (fs::directory_iterator it(abs, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (ec)
+            break;
+        const auto name = media::path::path_to_utf8(it->path().filename());
+        if (is_excluded_name(name))
+            continue;
+        if (!glob.empty() && !match_glob(glob, name))
+            continue;
         std::error_code sec;
-        const bool dir = entry.is_directory(sec);
-        if (ignored_by(patterns, rel, dir)) continue;
-        if (!glob.empty() && !match_glob(glob, name)) continue;
-        if (entry.is_symlink(sec)) {
-            auto canon = fs::weakly_canonical(entry.path(), sec);
-            if (!inside_root(resolved.mount.root, canon)) continue;
+        if (it->is_symlink(sec)) {
+            // List the link as a row; do not follow it out of the mount.
+            result.entries.push_back(make_node(join_rel2(resolved.virtual_rel, name), it->path()));
+            continue;
         }
-        result.entries.push_back(make_node(rel, entry.path()));
+        result.entries.push_back(make_node(join_rel2(resolved.virtual_rel, name), it->path()));
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        result.error = Error::make("EIO", ec.message());
+        result.entries.clear();
+        return result;
     }
     if (!resolved.is_bind) {
         std::set<std::string> names;
-        for (const auto& n : result.entries) names.insert(n.name);
-        const auto here = trim_slashes(resolved.rel);
+        for (const auto& n : result.entries)
+            names.insert(n.name);
+        const auto here = trim_slashes(resolved.virtual_rel);
         for (const auto& b : binds_) {
-            if (b.target_mount != resolved.requested_mount && b.target_mount != resolved.mount_name) continue;
-            // Virtual rows are shown on the mount the caller asked for, before a bind swallows the path.
-            if (b.target_mount != std::string(mount) && b.target_mount != resolved.requested_mount) continue;
+            if (b.target_mount != std::string(mount) && b.target_mount != resolved.requested_mount)
+                continue;
             const auto bind_path = trim_slashes(b.target_path);
             std::string child;
             if (here.empty()) {
+                if (bind_path.empty())
+                    continue;
                 child = bind_path.substr(0, bind_path.find('/'));
             } else if (bind_path.rfind(here + "/", 0) == 0) {
                 auto rest = bind_path.substr(here.size() + 1);
                 child = rest.substr(0, rest.find('/'));
             }
-            if (child.empty() || names.count(child)) continue;
-            if (!glob.empty() && !match_glob(glob, child)) continue;
+            if (child.empty() || names.count(child))
+                continue;
+            if (!glob.empty() && !match_glob(glob, child))
+                continue;
             Node n;
             n.name = child;
             n.path = join_rel2(here, child);
@@ -514,6 +974,15 @@ ListResult Store::list(const Caller& caller, std::string_view mount, std::string
     }
     std::sort(result.entries.begin(), result.entries.end(),
               [](const Node& a, const Node& b) { return a.name < b.name; });
+    if (!after.empty()) {
+        result.entries.erase(std::remove_if(result.entries.begin(), result.entries.end(),
+                                            [&](const Node& n) { return n.name <= after; }),
+                             result.entries.end());
+    }
+    if (limit > 0 && result.entries.size() > limit) {
+        result.next = result.entries[limit - 1].name;
+        result.entries.resize(limit);
+    }
     return result;
 }
 
@@ -535,77 +1004,160 @@ NodeResult Store::stat(const Caller& caller, std::string_view mount, std::string
         result.error = Error::make("ENOENT", "Not found");
         return result;
     }
-    result.node = make_node(resolved.rel.empty() ? std::string(resolved.mount.name) : resolved.rel, abs);
-    if (resolved.rel.empty()) result.node.name = resolved.mount.name;
+    const auto display = resolved.virtual_rel.empty() ? std::string(resolved.requested_mount)
+                                                      : resolved.virtual_rel;
+    result.node = make_node(display, abs);
+    if (resolved.virtual_rel.empty())
+        result.node.name = resolved.requested_mount;
     return result;
 }
 
 ReadResult Store::read(const Caller& caller, std::string_view mount, std::string_view subpath, const Range& range) const {
+    constexpr std::uint64_t k_max_buffered = 32ull * 1024ull * 1024ull;
     ReadResult result;
+    const auto opened = open_read(caller, mount, subpath);
+    if (opened.error || !opened.file) {
+        result.error = opened.error;
+        result.status = result.error.status ? result.error.status : vfs_errno_status(result.error.code);
+        return result;
+    }
+    const auto file_size = opened.file->size;
+    result.mime = opened.file->node.mime.empty() ? mime_for(opened.file->node.name, false)
+                                                 : opened.file->node.mime;
+    result.accept_ranges = "bytes";
+
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t want64 = 0;
+    if (range.active) {
+        if (range.unsatisfiable || file_size == 0) {
+            result.error = Error::make("EINVAL", "Range not satisfiable");
+            result.error.status = 416;
+            result.status = 416;
+            result.content_range = "bytes */" + std::to_string(file_size);
+            return result;
+        }
+        start = (std::min)(range.start, file_size - 1);
+        end = (std::min)(range.end, file_size - 1);
+        if (start > end || start >= file_size) {
+            result.error = Error::make("EINVAL", "Range not satisfiable");
+            result.error.status = 416;
+            result.status = 416;
+            result.content_range = "bytes */" + std::to_string(file_size);
+            return result;
+        }
+        want64 = end - start + 1;
+        result.status = 206;
+        result.content_range =
+            "bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(file_size);
+    } else {
+        result.status = 200;
+        if (file_size == 0) {
+            result.content_length = 0;
+            return result;
+        }
+        start = 0;
+        end = file_size - 1;
+        want64 = file_size;
+    }
+    if (want64 > k_max_buffered) {
+        result.error = Error::make("EFBIG", "buffered read is larger than 32 MiB; use open_read");
+        result.status = 413;
+        return result;
+    }
+    if (want64 > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())) {
+        result.error = Error::make("EFBIG", "read exceeds addressable size");
+        result.status = 413;
+        return result;
+    }
+    const auto want = static_cast<std::size_t>(want64);
+    auto& native = opened.file->file;
+    if (!native.seek(start)) {
+        result.error = Error::make("EIO", "seek failed");
+        result.status = 500;
+        return result;
+    }
+    result.body.assign(want, '\0');
+    Error read_err;
+    std::size_t got = 0;
+    while (got < want) {
+        const auto n = native.read(result.body.data() + got, want - got, read_err);
+        if (read_err) {
+            result.error = std::move(read_err);
+            result.status = 500;
+            result.body.clear();
+            return result;
+        }
+        if (n == 0)
+            break;
+        got += n;
+    }
+    if (got != want) {
+        result.error = Error::make("EIO", "short read");
+        result.status = 500;
+        result.body.clear();
+        return result;
+    }
+    result.content_length = got;
+    return result;
+}
+
+OpenReadResult Store::open_read(const Caller& caller, std::string_view mount, std::string_view subpath,
+                                const OperationContext& ctx) const
+{
+    OpenReadResult result;
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
+        result.error = stop_error(stop);
+        return result;
+    }
     Error err;
     auto resolved = resolve(caller, mount, subpath, false, err);
     if (err) {
         result.error = std::move(err);
-        result.status = result.error.status;
         return result;
     }
-    auto abs = jail(resolved.mount.root, resolved.rel, err);
-    if (err) {
-        result.error = std::move(err);
-        result.status = result.error.status;
-        return result;
-    }
-    std::error_code ec;
-    if (!fs::exists(abs, ec)) {
-        result.error = Error::make("ENOENT", "Not found");
-        result.status = 404;
-        return result;
-    }
-    if (fs::is_directory(abs, ec)) {
-        result.error = Error::make("EISDIR", "Path is a directory");
-        result.status = 400;
-        return result;
-    }
-    std::ifstream in(abs, std::ios::binary);
-    if (!in) {
+    if (path_excluded(resolved.rel)) {
         result.error = Error::make("EACCES", "Forbidden");
-        result.status = 403;
         return result;
     }
-    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    result.content_length = data.size();
-    result.mime = mime_for(media::path::path_to_utf8(abs.filename()), false);
-    if (!range.active) {
-        result.body = std::move(data);
-        result.status = 200;
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
+        result.error = stop_error(stop);
         return result;
     }
-    if (range.unsatisfiable || (data.empty() && range.active)) {
-        result.error = Error::make("EINVAL", "Range not satisfiable");
-        result.error.status = 416;
-        result.status = 416;
-        result.content_range = "bytes */" + std::to_string(data.size());
-        result.body.clear();
+    // Nofollow component walk + retained OS handle (no pathname reopen).
+    auto native = NativeFile::open_read(resolved.mount.root, resolved.rel, err);
+    if (err || !native) {
+        result.error = std::move(err);
         return result;
     }
-    const auto start = std::min(range.start, static_cast<std::uint64_t>(data.size()));
-    auto end = std::min(range.end, data.empty() ? 0 : static_cast<std::uint64_t>(data.size() - 1));
-    if (start > end || start >= data.size()) {
-        result.error = Error::make("EINVAL", "Range not satisfiable");
-        result.error.status = 416;
-        result.status = 416;
-        result.content_range = "bytes */" + std::to_string(data.size());
-        return result;
+    auto file = std::make_shared<OpenedRead>();
+    file->size = native.size();
+    file->file = std::move(native);
+    // Metadata path for mime/mtime only; bytes come from the retained handle.
+    Error meta_err;
+    auto abs = jail(resolved.mount.root, resolved.rel, meta_err);
+    if (!meta_err)
+        file->node = make_node(resolved.virtual_rel, abs);
+    else {
+        file->node.path = resolved.virtual_rel;
+        file->node.name = media::strutil::path_leaf(resolved.virtual_rel);
+        file->node.parent = parent_of(resolved.virtual_rel);
+        file->node.type = "file";
+        file->node.mime = mime_for(file->node.name, false);
     }
-    result.body = data.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(end - start + 1));
-    result.status = 206;
-    result.content_length = result.body.size();
-    result.content_range = "bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(data.size());
+    file->node.size = file->size;
+    result.file = std::move(file);
     return result;
 }
 
-NodeResult Store::write(const Caller& caller, std::string_view mount, std::string_view subpath, std::string_view bytes) const {
+NodeResult Store::write(const Caller& caller, std::string_view mount, std::string_view subpath,
+                        std::string_view bytes, const OperationContext& ctx) const
+{
     NodeResult result;
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
+        result.error = stop_error(stop);
+        return result;
+    }
     Error err;
     const auto clean = sanitize_subpath(subpath, err);
     if (err) {
@@ -619,43 +1171,151 @@ NodeResult Store::write(const Caller& caller, std::string_view mount, std::strin
         return result;
     }
     if (resolved.rel.empty()) {
-        result.error = Error::make("EISDIR", "Path is a directory");
+        result.error = Error::make("EISDIR", "cannot write the shared-folder root");
         return result;
     }
-    auto abs = jail(resolved.mount.root, resolved.rel, err);
+    if (path_excluded(resolved.rel)) {
+        result.error = Error::make("EACCES", "Forbidden");
+        return result;
+    }
+    std::error_code ec;
+    fs::create_directories(resolved.mount.root, ec);
+    if (ec) {
+        result.error = Error::make("EIO", ec.message());
+        return result;
+    }
+    auto parent = NativeDir::open_parent(resolved.mount.root, resolved.rel, true, err);
+    if (err || !parent) {
+        result.error = std::move(err);
+        return result;
+    }
+    const auto leaf = NativeDir::leaf_name(resolved.rel);
+    std::uint64_t replacing = 0;
+    {
+        Error ignore;
+        auto existing = parent.open_file_read(leaf, ignore);
+        if (existing)
+            replacing = existing.size();
+    }
+    QuotaHold hold;
+    if (const auto qerr = check_quota(caller, resolved, bytes.size(), replacing, &hold)) {
+        result.error = qerr;
+        return result;
+    }
+    auto still = [&]() {
+        return ctx.stop_reason() == OperationContext::Stop::None;
+    };
+    if (const auto werr = parent.replace_file(leaf, bytes, still)) {
+        result.error = werr;
+        return result;
+    }
+    Error meta_err;
+    auto abs = jail(resolved.mount.root, resolved.rel, meta_err);
+    if (!meta_err)
+        result.node = make_node(resolved.virtual_rel, abs);
+    else {
+        result.node.path = resolved.virtual_rel;
+        result.node.name = media::strutil::path_leaf(resolved.virtual_rel);
+        result.node.parent = parent_of(resolved.virtual_rel);
+        result.node.type = "file";
+        result.node.mime = mime_for(result.node.name, false);
+        result.node.size = bytes.size();
+    }
+    result.node.size = bytes.size();
+    return result;
+}
+
+NodeResult Store::touch(const Caller& caller, std::string_view mount, std::string_view subpath,
+                        const OperationContext& ctx) const
+{
+    NodeResult result;
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
+        result.error = stop_error(stop);
+        return result;
+    }
+    Error err;
+    const auto clean = sanitize_subpath(subpath, err);
+    if (err) {
+        result.error = err;
+        return result;
+    }
+    const auto written = sanitize_write_path(clean, false);
+    auto resolved = resolve(caller, mount, written, true, err);
     if (err) {
         result.error = std::move(err);
         return result;
     }
-    std::error_code ec;
-    std::uint64_t replacing = 0;
-    if (fs::is_regular_file(abs, ec)) replacing = static_cast<std::uint64_t>(fs::file_size(abs, ec));
-    if (quota_blocks(caller, resolved, bytes.size(), replacing)) {
-        result.error = Error::make("EDQUOT", "Quota exceeded");
+    if (resolved.rel.empty()) {
+        result.error = Error::make("EPERM", "cannot touch shared-folder root");
         return result;
     }
-    fs::create_directories(abs.parent_path(), ec);
-    if (ec) {
-        result.error = Error::make("EACCES", ec.message());
-        return result;
-    }
-    std::ofstream out(abs, std::ios::binary | std::ios::trunc);
-    if (!out) {
+    if (path_excluded(resolved.rel)) {
         result.error = Error::make("EACCES", "Forbidden");
         return result;
     }
-    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    out.close();
-    if (!out) {
-        result.error = Error::make("EIO", "write failed");
+    std::error_code ec;
+    fs::create_directories(resolved.mount.root, ec);
+    if (ec) {
+        result.error = Error::make("EIO", ec.message());
         return result;
     }
-    result.node = make_node(resolved.rel, abs);
+    auto parent = NativeDir::open_parent(resolved.mount.root, resolved.rel, true, err);
+    if (err || !parent) {
+        result.error = std::move(err);
+        return result;
+    }
+    const auto leaf = NativeDir::leaf_name(resolved.rel);
+    if (const auto bump = parent.bump_mtime(leaf); !bump) {
+        // existed — done
+    } else if (bump.code == "ENOENT") {
+        QuotaHold hold;
+        if (const auto qerr = check_quota(caller, resolved, 0, 0, &hold)) {
+            result.error = qerr;
+            return result;
+        }
+        if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
+            result.error = stop_error(stop);
+            return result;
+        }
+        Error create_err;
+        auto created = parent.create_exclusive(leaf, create_err);
+        if (create_err) {
+            if (create_err.code == "EEXIST") {
+                if (const auto again = parent.bump_mtime(leaf)) {
+                    result.error = again;
+                    return result;
+                }
+            } else {
+                result.error = std::move(create_err);
+                return result;
+            }
+        }
+    } else {
+        result.error = bump;
+        return result;
+    }
+    Error meta_err;
+    auto abs = jail(resolved.mount.root, resolved.rel, meta_err);
+    if (!meta_err)
+        result.node = make_node(resolved.virtual_rel, abs);
+    else {
+        result.node.path = resolved.virtual_rel;
+        result.node.name = media::strutil::path_leaf(resolved.virtual_rel);
+        result.node.parent = parent_of(resolved.virtual_rel);
+        result.node.type = "file";
+        result.node.mime = mime_for(result.node.name, false);
+    }
     return result;
 }
 
-NodeResult Store::mkdir(const Caller& caller, std::string_view mount, std::string_view subpath) const {
+NodeResult Store::mkdir(const Caller& caller, std::string_view mount, std::string_view subpath,
+                        const OperationContext& ctx) const
+{
     NodeResult result;
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
+        result.error = stop_error(stop);
+        return result;
+    }
     Error err;
     auto clean_in = sanitize_subpath(subpath, err);
     if (err) {
@@ -668,37 +1328,252 @@ NodeResult Store::mkdir(const Caller& caller, std::string_view mount, std::strin
         result.error = std::move(err);
         return result;
     }
-    auto abs = jail(resolved.mount.root, resolved.rel, err);
+    if (resolved.rel.empty()) {
+        result.error = Error::make("EPERM", "cannot mkdir shared-folder root");
+        return result;
+    }
+    if (path_excluded(resolved.rel)) {
+        result.error = Error::make("EACCES", "Forbidden");
+        return result;
+    }
+    std::error_code ec;
+    fs::create_directories(resolved.mount.root, ec);
+    if (ec) {
+        result.error = Error::make("EIO", ec.message());
+        return result;
+    }
+    if (const auto mk = native_mkdir_p(resolved.mount.root, resolved.rel)) {
+        result.error = mk;
+        return result;
+    }
+    Error meta_err;
+    auto abs = jail(resolved.mount.root, resolved.rel, meta_err);
+    if (!meta_err)
+        result.node = make_node(resolved.virtual_rel, abs);
+    else {
+        result.node.path = resolved.virtual_rel;
+        result.node.name = media::strutil::path_leaf(resolved.virtual_rel);
+        result.node.parent = parent_of(resolved.virtual_rel);
+        result.node.type = "dir";
+        result.node.mime = "inode/directory";
+    }
+    return result;
+}
+
+namespace {
+
+Error remove_tree(const fs::path& abs, const fs::path& mount_root, const OperationContext& ctx)
+{
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None)
+        return stop_error(stop);
+    std::error_code ec;
+    const auto st = fs::symlink_status(abs, ec);
+    if (ec)
+        return Error::make(ec == std::errc::no_such_file_or_directory ? "ENOENT" : "EIO",
+                           ec == std::errc::no_such_file_or_directory ? "Not found" : ec.message());
+    // Never follow links: delete the link itself.
+    if (fs::is_symlink(st) || !fs::is_directory(st)) {
+        fs::remove(abs, ec);
+        if (ec)
+            return Error::make("EACCES", ec.message());
+        return Error::ok();
+    }
+    for (fs::directory_iterator it(abs, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None)
+            return stop_error(stop);
+        if (ec)
+            break;
+        const auto child = it->path();
+        if (!inside_root(mount_root, child) && !entry_is_symlink(child, ec))
+            return Error::make("EFORBIDDEN", "path escapes mount root");
+        const auto child_err = remove_tree(child, mount_root, ctx);
+        if (child_err)
+            return child_err;
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory)
+        return Error::make("EIO", ec.message());
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None)
+        return stop_error(stop);
+    fs::remove(abs, ec);
+    if (ec)
+        return Error::make("EACCES", ec.message());
+    return Error::ok();
+}
+
+} // namespace
+
+Error Store::remove(const Caller& caller, std::string_view mount, std::string_view subpath, bool recursive,
+                    const OperationContext& ctx) const
+{
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None)
+        return stop_error(stop);
+    Error err;
+    auto resolved = resolve(caller, mount, subpath, true, err);
+    if (err)
+        return err;
+    if (resolved.rel.empty())
+        return Error::make("EPERM", "cannot delete shared-folder root");
+    if (path_excluded(resolved.rel))
+        return Error::make("EACCES", "Forbidden");
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None)
+        return stop_error(stop);
+    auto parent = NativeDir::open_parent(resolved.mount.root, resolved.rel, false, err);
+    if (err)
+        return err;
+    const auto leaf = NativeDir::leaf_name(resolved.rel);
+    // Symlinks and files: unlink without following.
+    const auto u = parent.unlink(leaf);
+    if (!u)
+        return Error::ok();
+    if (u.code == "ENOENT")
+        return u;
+    const auto r = parent.rmdir(leaf);
+    if (!r)
+        return Error::ok();
+    if (!recursive) {
+        if (r.code == "ENOTEMPTY")
+            return r;
+        return u.code == "EISDIR" ? r : u;
+    }
+    // Recursive: path walk after nofollow jail of the directory.
+    auto abs = jail(resolved.mount.root, resolved.rel, err, /*allow_final_symlink=*/true);
+    if (err)
+        return err;
+    if (is_physical_mount_root(resolved.mount.root, abs))
+        return Error::make("EPERM", "cannot delete shared-folder root");
+    return remove_tree(abs, resolved.mount.root, ctx);
+}
+
+NodeResult Store::relocate(const Caller& caller, std::string_view from_mount, std::string_view from_path,
+                           std::string_view to_mount, std::string_view to_path,
+                           const OperationContext& ctx) const
+{
+    NodeResult result;
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
+        result.error = stop_error(stop);
+        return result;
+    }
+    Error err;
+    if (trim_slashes(std::string(from_path)).empty() || trim_slashes(std::string(to_path)).empty()) {
+        result.error = Error::make("EINVAL", "path is required");
+        return result;
+    }
+    auto src = resolve(caller, from_mount, from_path, true, err);
     if (err) {
         result.error = std::move(err);
         return result;
     }
-    std::error_code ec;
-    fs::create_directories(abs, ec);
-    if (ec) {
-        result.error = Error::make("EACCES", ec.message());
+    if (src.rel.empty()) {
+        result.error = Error::make("EPERM", "cannot move shared-folder root");
         return result;
     }
-    result.node = make_node(resolved.rel, abs);
-    return result;
-}
-
-Error Store::remove(const Caller& caller, std::string_view mount, std::string_view subpath, bool recursive) const {
-    Error err;
-    auto resolved = resolve(caller, mount, subpath, true, err);
-    if (err) return err;
-    auto abs = jail(resolved.mount.root, resolved.rel, err);
-    if (err) return err;
-    std::error_code ec;
-    if (!fs::exists(abs, ec)) return Error::make("ENOENT", "Not found");
-    if (fs::is_directory(abs, ec) && !recursive) {
-        fs::remove(abs, ec);
-        if (ec) return Error::make("EACCES", ec.message());
-        return Error::ok();
+    if (path_excluded(src.rel)) {
+        result.error = Error::make("EACCES", "Forbidden");
+        return result;
     }
-    fs::remove_all(abs, ec);
-    if (ec) return Error::make("EACCES", ec.message());
-    return Error::ok();
+    auto dst = resolve(caller, to_mount, to_path, true, err);
+    if (err) {
+        result.error = std::move(err);
+        return result;
+    }
+    if (dst.rel.empty()) {
+        result.error = Error::make("EPERM", "cannot replace shared-folder root");
+        return result;
+    }
+    if (path_excluded(dst.rel)) {
+        result.error = Error::make("EACCES", "Forbidden");
+        return result;
+    }
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
+        result.error = stop_error(stop);
+        return result;
+    }
+    std::error_code ec;
+    fs::create_directories(dst.mount.root, ec);
+    if (ec) {
+        result.error = Error::make("EIO", ec.message());
+        return result;
+    }
+    auto src_parent = NativeDir::open_parent(src.mount.root, src.rel, false, err);
+    if (err || !src_parent) {
+        result.error = std::move(err);
+        return result;
+    }
+    auto dst_parent = NativeDir::open_parent(dst.mount.root, dst.rel, true, err);
+    if (err || !dst_parent) {
+        result.error = std::move(err);
+        return result;
+    }
+    const auto src_leaf = NativeDir::leaf_name(src.rel);
+    const auto dst_leaf = NativeDir::leaf_name(dst.rel);
+    // Self-nesting check via jail paths (display/measure only).
+    Error jail_err;
+    auto src_abs = jail(src.mount.root, src.rel, jail_err, /*allow_final_symlink=*/true);
+    auto dst_abs = jail(dst.mount.root, dst.rel, jail_err, /*allow_final_symlink=*/false,
+                        /*allow_missing=*/true);
+    if (!jail_err) {
+        const auto src_key = norm_generic(src_abs);
+        const auto dst_key = norm_generic(dst_abs);
+        if (src_key != dst_key && dst_key.rfind(src_key + "/", 0) == 0) {
+            result.error = Error::make("EINVAL", "cannot move a folder into itself");
+            return result;
+        }
+    }
+    // Bytes entering a home ledger (new owner or from non-home storage) count.
+    const std::string src_owner = src.owner_id.empty() ? caller.user_id : src.owner_id;
+    const std::string dst_owner = dst.owner_id.empty() ? caller.user_id : dst.owner_id;
+    const bool src_home = is_home_quota_target(src.requested_mount, src_owner, src.is_bind)
+        || is_home_quota_target(src.mount_name, src_owner, src.is_bind);
+    const bool dst_home = is_home_quota_target(dst.requested_mount, dst_owner, dst.is_bind)
+        || is_home_quota_target(dst.mount_name, dst_owner, dst.is_bind);
+    QuotaHold hold;
+    if (dst_home && !(src_home && src_owner == dst_owner)) {
+        if (jail_err) {
+            result.error = Error::make("EIO", "quota usage is unavailable");
+            return result;
+        }
+        const auto sized = entry_bytes(src_abs);
+        if (!sized.ok) {
+            result.error = Error::make("EIO", "quota usage is unavailable");
+            return result;
+        }
+        if (const auto qerr = check_quota(caller, dst, sized.bytes, 0, &hold)) {
+            result.error = qerr;
+            return result;
+        }
+    }
+    const bool case_only = src.mount.root == dst.mount.root && src.rel != dst.rel
+        && norm_generic(src.mount.root / src.rel) == norm_generic(dst.mount.root / dst.rel);
+    if (case_only) {
+        const auto temp = ".pm-vfs-case-" + std::to_string(std::random_device{}());
+        if (const auto e1 = src_parent.rename_into(src_leaf, src_parent, temp)) {
+            result.error = e1;
+            return result;
+        }
+        if (const auto e2 = src_parent.rename_into(temp, dst_parent, dst_leaf)) {
+            (void)src_parent.rename_into(temp, src_parent, src_leaf);
+            result.error = e2;
+            return result;
+        }
+    } else if (const auto moved = src_parent.rename_into(src_leaf, dst_parent, dst_leaf)) {
+        result.error = moved;
+        if (moved.code == "EEXIST")
+            result.error.status = 409;
+        return result;
+    }
+    Error meta_err;
+    auto final_abs = jail(dst.mount.root, dst.rel, meta_err);
+    if (!meta_err)
+        result.node = make_node(dst.virtual_rel, final_abs);
+    else {
+        result.node.path = dst.virtual_rel;
+        result.node.name = media::strutil::path_leaf(dst.virtual_rel);
+        result.node.parent = parent_of(dst.virtual_rel);
+        result.node.type = "file";
+        result.node.mime = mime_for(result.node.name, false);
+    }
+    return result;
 }
 
 } // namespace pm::vfs

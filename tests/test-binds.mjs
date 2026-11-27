@@ -32,7 +32,7 @@ writeFileSync(join(assets, 'already.txt'), 'assets');
 const cfg = join(root, 'vfs.json');
 const binds = join(root, 'binds.json');
 writeFileSync(cfg, JSON.stringify([
-  { name: 'root', type: 'fs', path: rootDir },
+  { name: 'root', type: 'fs', path: rootDir, isPublic: true },
   { name: 'assets', type: 'fs', path: assets },
   { name: 'deepbind', type: 'fs', path: deep },
   { name: 'ch2-shared', type: 'fs', path: shared },
@@ -64,8 +64,11 @@ assert(marker.status === 0 && marker.json?.text === 'deep-marker', 'read through
 
 const wrote = vfs(['write', 'root', 'assets/bind-written.txt', '--data', 'via-bind']);
 assert(wrote.status === 0, `write through bind (got ${wrote.stdout} ${wrote.stderr})`);
+assert(wrote.json?.path === 'assets/bind-written.txt', `bind write returns virtual path (got ${wrote.json?.path})`);
 assert(existsSync(join(assets, 'bind-written.txt')), 'file landed on the source mount');
 assert(readFileSync(join(assets, 'bind-written.txt'), 'utf8') === 'via-bind', 'source bytes match');
+const bindStat = vfs(['stat', 'root', 'assets/bind-written.txt']);
+assert(bindStat.status === 0 && bindStat.json?.path === 'assets/bind-written.txt', 'bind stat keeps virtual path');
 
 const sharedRead = vfs(['read', 'root', 'shared/a.txt']);
 assert(sharedRead.status === 0 && sharedRead.json?.text === 'shared-a', 'readonly bind can be read');

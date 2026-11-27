@@ -3,7 +3,8 @@
     "name": "root",
     "type": "fs",
     "path": "fixtures/vfs",
-    "searchable": false
+    "searchable": false,
+    "isPublic": true
   },
   {
     "name": "assets",

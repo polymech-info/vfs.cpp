@@ -53,6 +53,14 @@ assert(names(sub).includes('inner.txt'), 'ls subfolder');
 const glob = vfs(['ls', 'ch1', '--glob', '*.json']);
 assert(glob.status === 0 && names(glob).includes('data.json') && names(glob).every((n) => n.endsWith('.json')), 'glob *.json');
 
+const page1 = vfs(['ls', 'ch1', '--limit', '2']);
+assert(page1.status === 0 && names(page1).length === 2 && page1.json?.next, 'ls page has next');
+const page2 = vfs(['ls', 'ch1', '--limit', '2', '--after', page1.json.next]);
+assert(page2.status === 0 && names(page2).length >= 1, 'ls page continues after cursor');
+assert(names(page2).every((n) => n > page1.json.next), 'ls page2 names are after the cursor');
+const allNames = [...names(page1), ...names(page2)];
+assert(new Set(allNames).size === allNames.length, 'ls pages do not overlap');
+
 const missingMount = vfs(['ls', 'nonexistent-mount-xyz']);
 assert(missingMount.status !== 0 && missingMount.json?.status === 404, 'unknown mount is 404');
 const missingDir = vfs(['ls', 'ch1', 'no-such-dir-xyz']);
@@ -73,12 +81,32 @@ const st = vfs(['stat', 'ch1', 'hello.txt']);
 assert(st.status === 0 && st.json?.name === 'hello.txt' && st.json.size > 0 && st.json.mtime !== undefined, 'stat file');
 
 assert(!names(top).includes('vfs-settings.json'), 'vfs-settings.json is hidden');
-assert(!names(top).includes('secret'), 'gitignore secret/ is hidden');
+assert(names(top).includes('secret'), 'ordinary browsing does not apply .gitignore');
 assert(!names(top).some((n) => n.startsWith('.')), 'dotfiles are hidden');
 const star = vfs(['ls', 'ch1', '--glob', '*']);
 assert(!names(star).includes('.gitignore') && !names(star).includes('.hidden-file') && !names(star).includes('vfs-settings.json'), 'glob * still hides defaults');
 const denied = vfs(['read', 'ch1', 'vfs-settings.json']);
 assert(denied.json?.status === 403, 'reading vfs-settings.json is 403');
+
+writeFileSync(join(ch1, 'empty.txt'), '');
+const emptyGet = vfs(['get', 'ch1', 'empty.txt']);
+assert(emptyGet.status === 0 && emptyGet.json?.status === 200 && emptyGet.json?.contentLength === 0 && emptyGet.json?.body === '', `empty file get (got ${emptyGet.stdout})`);
+
+const touched = vfs(['touch', 'ch1', 'brand-new.txt']);
+assert(touched.status === 0 && touched.json?.name === 'brand-new.txt' && touched.json?.size === 0, `touch creates empty (got ${touched.stdout})`);
+writeFileSync(join(ch1, 'keep.txt'), 'do-not-truncate');
+const retouch = vfs(['touch', 'ch1', 'keep.txt']);
+assert(retouch.status === 0, 'touch existing exits 0');
+const kept = vfs(['read', 'ch1', 'keep.txt']);
+assert(kept.status === 0 && kept.json?.text === 'do-not-truncate', 'touch does not truncate');
+
+const rootRm = vfs(['rm', 'ch1', '']);
+assert(rootRm.status !== 0, 'refuse delete of mount root via empty path');
+const moved = vfs(['mv', 'ch1', 'keep.txt', 'ch1', 'kept.txt']);
+assert(moved.status === 0 && moved.json?.name === 'kept.txt', `mv rename (got ${moved.stdout})`);
+assert(vfs(['read', 'ch1', 'kept.txt']).json?.text === 'do-not-truncate', 'mv keeps contents');
+const clash = vfs(['mv', 'ch1', 'kept.txt', 'ch1', 'hello.txt']);
+assert(clash.status !== 0 && clash.json?.status === 409, `mv no-replace (got ${clash.stdout})`);
 
 const part = vfs(['get', 'ch1', 'large.txt', '--range', 'bytes=10-19']);
 assert(part.json?.status === 206 && part.json?.contentRange === 'bytes 10-19/3600' && part.json?.contentLength === 10 && part.json?.body === 'KLMNOPQRST', `range 10-19 (got ${part.stdout})`);

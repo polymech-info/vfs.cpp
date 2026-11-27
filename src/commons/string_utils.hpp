@@ -1,5 +1,8 @@
 #pragma once
-// Standalone copy of src/string_utils.hpp. Moves to a shared package later.
+// Standalone copy, used only when this package is the top-level project.
+#if defined(PM_COMMONS_PROVIDES_IS_HTTP_URL)
+#include "string/string_utils.hpp"
+#else
 //
 // Lightweight, dependency-free string + fuzzy-matching utilities.
 //
@@ -394,3 +397,4 @@ float embed_match_score(const std::string& query, const std::string& haystack);
 #endif // FEATURE_LLAMA || FEATURE_COMMAND_LLAMA_INFERENCE
 
 } // namespace media::strutil
+#endif

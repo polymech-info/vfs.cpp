@@ -115,11 +115,14 @@ int main(int argc, char** argv) {
 
     auto* mounts_cmd = app.add_subcommand("mounts", "List mount names");
 
-    std::string ls_mount, ls_path, ls_glob;
+    std::string ls_mount, ls_path, ls_glob, ls_after;
+    std::size_t ls_limit = 0;
     auto* ls = app.add_subcommand("ls", "List a directory");
     ls->add_option("mount", ls_mount, "Mount name")->required();
     ls->add_option("path", ls_path, "Relative path");
     ls->add_option("--glob", ls_glob, "Filename glob");
+    ls->add_option("--limit", ls_limit, "Max entries (0 = unlimited)");
+    ls->add_option("--after", ls_after, "Continue after this name cursor");
 
     std::string stat_mount, stat_path;
     auto* stat_cmd = app.add_subcommand("stat", "Stat a path");
@@ -149,12 +152,24 @@ int main(int argc, char** argv) {
     mkdir_cmd->add_option("mount", mkdir_mount)->required();
     mkdir_cmd->add_option("path", mkdir_path)->required();
 
+    std::string touch_mount, touch_path;
+    auto* touch_cmd = app.add_subcommand("touch", "Create an empty file or bump mtime");
+    touch_cmd->add_option("mount", touch_mount)->required();
+    touch_cmd->add_option("path", touch_path)->required();
+
     std::string rm_mount, rm_path;
     bool rm_recursive = false;
     auto* rm_cmd = app.add_subcommand("rm", "Remove a file or directory");
     rm_cmd->add_option("mount", rm_mount)->required();
     rm_cmd->add_option("path", rm_path)->required();
     rm_cmd->add_flag("-r,--recursive", rm_recursive);
+
+    std::string mv_from_mount, mv_from_path, mv_to_mount, mv_to_path;
+    auto* mv_cmd = app.add_subcommand("mv", "Rename or move within jailed mounts");
+    mv_cmd->add_option("from-mount", mv_from_mount)->required();
+    mv_cmd->add_option("from-path", mv_from_path)->required();
+    mv_cmd->add_option("to-mount", mv_to_mount)->required();
+    mv_cmd->add_option("to-path", mv_to_path)->required();
 
     std::string copy_request;
     std::string copy_op = "copy";
@@ -285,11 +300,14 @@ int main(int argc, char** argv) {
     if (serve_cmd->parsed()) return pm::vfs::serve_http(store, serve_host, serve_port);
 
     if (ls->parsed()) {
-        auto listed = store.list(caller, ls_mount, ls_path, ls_glob);
+        auto listed = store.list(caller, ls_mount, ls_path, ls_glob, ls_limit, ls_after);
         if (listed.error) emit_error(listed.error);
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& n : listed.entries) arr.push_back(node_json(n));
-        emit({{"ok", true}, {"status", 200}, {"entries", arr}}, true);
+        nlohmann::json body = {{"ok", true}, {"status", 200}, {"entries", arr}};
+        if (!listed.next.empty())
+            body["next"] = listed.next;
+        emit(body, true);
     }
     if (stat_cmd->parsed()) {
         auto st = store.stat(caller, stat_mount, stat_path);
@@ -354,10 +372,28 @@ int main(int argc, char** argv) {
         j["success"] = true;
         emit(j, true);
     }
+    if (touch_cmd->parsed()) {
+        auto touched = store.touch(caller, touch_mount, touch_path);
+        if (touched.error) emit_error(touched.error);
+        auto j = node_json(touched.node);
+        j["ok"] = true;
+        j["status"] = 200;
+        j["success"] = true;
+        emit(j, true);
+    }
     if (rm_cmd->parsed()) {
         auto err = store.remove(caller, rm_mount, rm_path, rm_recursive);
         if (err) emit_error(err);
         emit({{"ok", true}, {"status", 200}, {"success", true}, {"path", rm_path}}, true);
+    }
+    if (mv_cmd->parsed()) {
+        auto moved = store.relocate(caller, mv_from_mount, mv_from_path, mv_to_mount, mv_to_path);
+        if (moved.error) emit_error(moved.error);
+        auto j = node_json(moved.node);
+        j["ok"] = true;
+        j["status"] = 200;
+        j["success"] = true;
+        emit(j, true);
     }
     if (copy_cmd->parsed()) {
         CopyRequest req;

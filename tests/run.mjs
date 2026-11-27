@@ -11,6 +11,7 @@ const files = [
   'test-copy.mjs',
   'test-binds.mjs',
   'test-quota.mjs',
+  'test-hardening.mjs',
   'test-http.mjs',
 ];
 

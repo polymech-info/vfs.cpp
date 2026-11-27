@@ -136,4 +136,38 @@ Store Store::open_json(std::string_view mounts_json, std::string_view binds_json
     return store;
 }
 
+Store Store::open_mounts(std::vector<Mount> mounts, Error& err)
+{
+    Store store;
+    err = Error::ok();
+    for (auto& m : mounts) {
+        if (m.name.empty() || m.root.empty()) {
+            err = Error::make("EINVAL", "mount requires name and path");
+            return {};
+        }
+        if (m.type.empty())
+            m.type = "fs";
+        if (m.type != "fs" && m.type != "local") {
+            err = Error::make("EINVAL", "unsupported mount type: " + m.type);
+            return {};
+        }
+        // Prefer a canonical root; fall back to absolute+lexical so a temporarily
+        // missing folder does not take down every other mount on this node.
+        std::error_code ec;
+        auto canon = fs::weakly_canonical(m.root, ec);
+        if (!ec) {
+            m.root = std::move(canon);
+        } else {
+            auto abs = fs::absolute(m.root, ec);
+            if (ec) {
+                err = Error::make("EIO", ec.message().empty() ? "mount path is invalid" : ec.message());
+                return {};
+            }
+            m.root = abs.lexically_normal();
+        }
+        store.mounts_.push_back(std::move(m));
+    }
+    return store;
+}
+
 } // namespace pm::vfs

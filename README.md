@@ -2,6 +2,13 @@
 
 A portable virtual filesystem. One C++ library jails a set of directories, then lists, reads, writes, and copies inside that jail. Desktop, a small HTTP server, and a future Android build all call the same code.
 
+Package triangle (settled): this package owns **Store / URI / backends /
+transfers** — not peer dial or pairing. Node connectivity lives in
+[server.cpp](../server.cpp/README.md). Generic HTTP lives in
+[commons.cpp](../commons.cpp/README.md) (`pm-commons-net`). Migration plan:
+[docs/vfs-refactor.md](../../docs/vfs-refactor.md). Tanit desktop is one
+vertical that registers backends.
+
 The library has no sockets and no auth product. A host picks how to reach it:
 
 | host | how it calls the jail |
@@ -11,9 +18,12 @@ The library has no sockets and no auth product. A host picks how to reach it:
 | Tanit desktop, later | `add_subdirectory` and `pm::vfs::Store` |
 | Android, later | JNI into `Store` on a directory the app is allowed to read |
 
-`src/vfs` in the Tanit repo stays the desktop **client** (`vfs://`, ftp, ssh, mtp, `tanit-cli cp`). This package is the **jail** that client can talk to. `npm run test:vfs-copy` in the Tanit repo still drives `tanit-cli`. The suites in `tests/` here drive `pm-vfs`.
+Until the refactor finishes, Tanit still compiles much of the multi-scheme
+client under `src/vfs`. The destination is `pm-vfs-client` plus a node VFS
+backend in server.cpp — see the refactor doc. `npm run test:vfs-copy` still
+drives `tanit-cli`. The suites in `tests/` here drive `pm-vfs`.
 
-ACL is a later package (`packages/acl.cpp`). Until it exists, every mount is readable and writable by whoever can run the process. Quota is the one limit that is already on: an env cap on `home` writes.
+ACL lives in `packages/acl.cpp` (`pm::acl::VfsAcl`, `vfs-settings.json`). This jail does not link it yet, so every mount is readable and writable by whoever can run the process. Quota is the limit that is already on: an env cap on `home` writes.
 
 Design notes and the ordered follow-ups live in [design.md](design.md).
 
@@ -213,10 +223,10 @@ auto text = store.read(me, "root", "readme.txt", {});
 
 Headers are under `include/pm/vfs/`. Namespace `pm::vfs`. C++20.
 
-`src/commons/` holds a copy of the shared string helpers and path sanitizer so this package configures alone. That copy moves to its own package later. The jail calls `sanitize_subpath` and `sanitize_write_path` from there.
+`src/commons/` holds a copy of the string helpers and path sanitizer so this package configures alone. A host build (`PM_COMMONS_PROVIDES_IS_HTTP_URL`) does not compile that `.cpp`. Those calls go to `pm-commons-lib` (`fs/path_sanitizer.hpp`, `string/string_utils.hpp`). The jail still calls `sanitize_subpath` and `sanitize_write_path`. This package does not implement `pm::vfs::ops::collect_copy_at`; that walker stays in the host.
 
 ## What is not in this tree yet
 
-Signed download URLs, search, zip export, and image resize on GET. Username to uuid lookup. An ACL package. A Drogon adapter. Wiring into the Tanit root build (`FEATURE_PM_VFS` stays off until a real call site exists). Android JNI.
+Signed download URLs, search, zip export, and image resize on GET. Username to uuid lookup. An ACL package. A Drogon adapter. Android JNI. Tanit links `pm-vfs-lib` from `FEATURE_COMMAND_LLM` (the LLM server). That is not the desktop copy queue.
 
 Those are listed, in order, in [design.md](design.md).

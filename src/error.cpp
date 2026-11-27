@@ -16,10 +16,12 @@ Error Error::make(std::string code, std::string message) {
 
 int vfs_errno_status(const std::string& code) {
     if (code == "ENOENT" || code == "ENOTDIR") return 404;
-    if (code == "EACCES" || code == "EACCESS" || code == "EFORBIDDEN") return 403;
+    if (code == "EACCES" || code == "EACCESS" || code == "EFORBIDDEN" || code == "EGRANT" || code == "EPERM")
+        return 403;
     if (code == "EISDIR" || code == "EINVAL" || code == "ELOOP" || code == "EMLINK") return 400;
     if (code == "EEXIST") return 409;
     if (code == "EFBIG") return 413;
+    if (code == "ECANCELLED") return 499;
     if (code == "ENOSPC" || code == "EDQUOT") return 507;
     if (code == "auth_required") return 401;
     return 500;
@@ -35,6 +37,9 @@ std::string default_vfs_message(const std::string& code) {
     if (code == "ENOENT" || code == "ENOTDIR") return "Not found";
     if (code == "EISDIR") return "Path is a directory";
     if (code == "EACCES" || code == "EACCESS" || code == "EFORBIDDEN") return "Forbidden";
+    if (code == "EGRANT") return "Folder access was revoked";
+    if (code == "ECANCELLED") return "Cancelled";
+    if (code == "EPERM") return "Operation not permitted";
     if (code == "EEXIST") return "Conflict";
     if (code == "EINVAL") return "Bad request";
     if (code == "ENOSPC") return "Insufficient Storage";

@@ -32,8 +32,8 @@ HTTP adapters  translate /api/vfs/* onto the lib. Pick one at compile time.
   drogon       optional wrapper only. packages/drogon stays source for
                other app servers and is not a vfs dependency.
 
-packages/acl.cpp   optional. Implements IVfsAuthorizer. Default build
-                   links AllowAll and never opens vfs-settings.json.
+packages/acl.cpp   optional, already built as pm-acl-lib. Store still
+                   does not link it. PM_VFS_WITH_ACL is the switch.
 ```
 
 A caller is a plain struct: `user_id` (empty means anonymous). The CLI passes
@@ -109,7 +109,8 @@ Out of the first build (later slices, still this package unless noted):
   understands mount names, `home`, `user:{uuid}`, and a bare uuid under the
   `root` mount.
 - Zip compress. Easy to add once list + read exist; not on the first CLI.
-- `packages/acl.cpp`.
+- Wiring `packages/acl.cpp` into Store (`PM_VFS_WITH_ACL`). The ACL
+  package itself is built and tested on its own.
 
 Home routes in the TS file (`/api/vfs/ls` with no `{mount}`) are sugar for
 mount `home`. One C++ function takes the mount name. The router defaults it.
@@ -210,11 +211,13 @@ Status mapping: `EFORBIDDEN`/`EACCES` 403, `ENOENT` 404, `EEXIST` 409,
 `EFBIG` 413, `EDQUOT`/`ENOSPC` 507, anything else 400 or 500.
 
 ACL routes (`/api/vfs/acl`, grant, revoke) return 404 until `packages/acl.cpp`
-is linked. They are not stubbed inside `pm-vfs`.
+is linked into `serve`. They are not stubbed inside `pm-vfs`. The ACL
+package itself is `pm-acl` / `pm-acl-lib`.
 
 ## ACL package
 
-`packages/acl.cpp` is a second static lib, `pm-acl`, built only when asked.
+`packages/acl.cpp` is a second static lib, `pm-acl-lib`, with CLI `pm-acl`.
+It builds on its own. Store does not link it until `PM_VFS_WITH_ACL`.
 
 It owns `vfs-settings.json` (owner, groups, entries of user or group +
 permissions `read|list|write|mkdir|delete`). It implements `IVfsAuthorizer`
@@ -337,7 +340,7 @@ packages/vfs.cpp/
   src/                  path, config, store, copy, tasks, http
   cli/main.cpp
   tests/                path, config, basic, copy, binds, quota, http
-packages/acl.cpp/       not created until its todo
+packages/acl.cpp/       pm-acl-lib + pm-acl. Store wiring still open.
 ```
 
 Todos 1–8 (skeleton through httplib serve and transfer tasks) are in this tree.
@@ -360,8 +363,9 @@ next one starts. Do not build the full app for these.
 9. **App link.** `FEATURE_PM_VFS` in the root `CMakeLists.txt` only, default
    OFF. One call site later (file panel or a `tanit-cli vfs` passthrough).
    Presets unchanged until that call site is real.
-10. **`packages/acl.cpp`.** `IVfsAuthorizer`, `vfs-settings.json`, grant and
-    revoke, `PM_VFS_WITH_ACL`. Own `test:pm-acl`. Deny test moves here.
+10. **Wire `packages/acl.cpp` into Store.** The package, CLI, and
+    `test:pm-acl` are in. Still open: `IVfsAuthorizer`, `PM_VFS_WITH_ACL`,
+    and the deny case on a real `pm-vfs` op.
 11. **Android JNI.** `nativeDeviceVfsList` / `nativeDeviceVfsRead` over one
     local mount. Do not route it through Drogon or through
     `service_vfs_list`.

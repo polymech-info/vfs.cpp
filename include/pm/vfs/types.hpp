@@ -65,6 +65,11 @@ struct CopyReport {
 struct ListResult {
     Error error;
     std::vector<Node> entries;
+    /// Opaque cursor for the next page (`after=<next>`). Empty when complete.
+    std::string next;
+    /// Optional caller capabilities for this folder (`list`/`stat`/`read`/…).
+    /// Empty when the backend does not advertise grants (local jail lists).
+    std::vector<std::string> can;
 };
 
 struct NodeResult {
@@ -99,6 +104,25 @@ struct Range {
     bool unsatisfiable = false;
     std::uint64_t start = 0;
     std::uint64_t end = 0;
+};
+
+/// Cancellation / live grant checks for long-running Store work.
+struct OperationContext {
+    std::function<bool()> still_granted;
+    std::function<bool()> cancelled;
+
+    enum class Stop : std::uint8_t { None, Cancelled, Revoked };
+
+    [[nodiscard]] Stop stop_reason() const
+    {
+        if (cancelled && cancelled())
+            return Stop::Cancelled;
+        if (still_granted && !still_granted())
+            return Stop::Revoked;
+        return Stop::None;
+    }
+
+    [[nodiscard]] bool should_stop() const { return stop_reason() != Stop::None; }
 };
 
 } // namespace pm::vfs

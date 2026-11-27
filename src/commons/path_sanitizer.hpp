@@ -1,5 +1,9 @@
 #pragma once
-// Standalone copy of src/core/path_sanitizer.hpp. Moves to a shared package later.
+// Standalone copy, used only when this package is the top-level project.
+// A host build defines PM_COMMONS_PROVIDES_IS_HTTP_URL and includes commons.
+#if defined(PM_COMMONS_PROVIDES_IS_HTTP_URL)
+#include "fs/path_sanitizer.hpp"
+#else
 
 #include <filesystem>
 #include <string>
@@ -15,7 +19,16 @@ inline std::string path_to_utf8(const std::filesystem::path& path)
 
 inline std::filesystem::path path_from_utf8(std::string_view text)
 {
+    // char8_t keeps this UTF-8. A char constructor uses the Windows ANSI code page.
+    // Android native files are C++17, where char8_t is not a type and u8path is not deprecated.
+    if (text.empty())
+        return {};
+#if defined(__cpp_char8_t)
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(text.data()), text.size()));
+#else
     return std::filesystem::u8path(text.begin(), text.end());
+#endif
 }
 
 inline std::string path_to_generic_utf8(const std::filesystem::path& path)
@@ -82,4 +95,18 @@ bool validate_path_spec_for_input_selection(const std::string &raw, std::string 
  */
 bool validate_url_spec_for_input_selection(const std::string &raw, std::string &err);
 
+std::filesystem::path confine_to_root(const std::filesystem::path& root,
+                                      std::string_view key,
+                                      std::string& err);
+std::string vfs_object_filename(std::string_view scope,
+                                std::string_view mount,
+                                std::string_view relative);
+bool vfs_mount_name_ok(std::string_view name);
+std::filesystem::path make_cache_temp(const std::filesystem::path& directory);
+bool publish_file(const std::filesystem::path& completed_temp,
+                  const std::filesystem::path& destination,
+                  std::string& err);
+void discard_file(const std::filesystem::path& incoming);
+
 } // namespace media::path
+#endif

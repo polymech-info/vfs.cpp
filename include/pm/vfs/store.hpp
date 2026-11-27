@@ -1,8 +1,11 @@
 #pragma once
 
+#include "pm/vfs/native.hpp"
 #include "pm/vfs/types.hpp"
 
+#include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +30,19 @@ struct Bind {
     std::string acl;
 };
 
+/// Open file retained after nofollow open under the mount root. Stream from
+/// @p file; do not reopen the path.
+struct OpenedRead {
+    NativeFile file;
+    Node node;
+    std::uint64_t size = 0;
+};
+
+struct OpenReadResult {
+    Error error;
+    std::shared_ptr<OpenedRead> file;
+};
+
 class Store {
 public:
     static Store open(const std::filesystem::path& config_path,
@@ -38,18 +54,37 @@ public:
                            const std::filesystem::path& base_dir,
                            Error& err);
 
+    /// Programmatic mounts without a JSON round-trip. Roots are canonicalized;
+    /// failure fails closed.
+    static Store open_mounts(std::vector<Mount> mounts, Error& err);
+
     std::vector<MountInfo> mounts() const;
 
+    /// @p limit 0 means no page cap. @p after skips names lexicographically
+    /// less than or equal to the cursor (from a prior @c ListResult::next).
     ListResult list(const Caller& caller, std::string_view mount, std::string_view subpath,
-                    std::string_view glob = {}) const;
+                    std::string_view glob = {}, std::size_t limit = 0,
+                    std::string_view after = {}) const;
     NodeResult stat(const Caller& caller, std::string_view mount, std::string_view subpath) const;
     ReadResult read(const Caller& caller, std::string_view mount, std::string_view subpath,
                     const Range& range = {}) const;
+    /// Resolve, open and validate as one step. Caller streams from the handle.
+    OpenReadResult open_read(const Caller& caller, std::string_view mount, std::string_view subpath,
+                             const OperationContext& ctx = {}) const;
     NodeResult write(const Caller& caller, std::string_view mount, std::string_view subpath,
-                     std::string_view bytes) const;
-    NodeResult mkdir(const Caller& caller, std::string_view mount, std::string_view subpath) const;
+                     std::string_view bytes, const OperationContext& ctx = {}) const;
+    /// Create an empty file if missing, or bump mtime on an existing file or
+    /// directory. Never truncates existing file contents. Exclusive create.
+    NodeResult touch(const Caller& caller, std::string_view mount, std::string_view subpath,
+                     const OperationContext& ctx = {}) const;
+    NodeResult mkdir(const Caller& caller, std::string_view mount, std::string_view subpath,
+                     const OperationContext& ctx = {}) const;
     Error remove(const Caller& caller, std::string_view mount, std::string_view subpath,
-                 bool recursive) const;
+                 bool recursive, const OperationContext& ctx = {}) const;
+    /// Rename or move within the jailed mounts. Same-volume rename; no byte copy.
+    NodeResult relocate(const Caller& caller, std::string_view from_mount, std::string_view from_path,
+                        std::string_view to_mount, std::string_view to_path,
+                        const OperationContext& ctx = {}) const;
     CopyResult copy(const Caller& caller, const CopyRequest& request) const;
 
     const std::vector<Mount>& mount_table() const { return mounts_; }
@@ -59,7 +94,10 @@ private:
     struct Resolved {
         Mount mount;
         std::string mount_name;
+        /// Physical path under the resolved mount (after bind rewrite).
         std::string rel;
+        /// Caller-visible path under the requested mount (never rewritten by binds).
+        std::string virtual_rel;
         std::string owner_id;
         bool is_bind = false;
         bool readonly = false;
@@ -68,10 +106,33 @@ private:
 
     Resolved resolve(const Caller& caller, std::string_view mount, std::string_view subpath,
                      bool for_write, Error& err) const;
-    std::filesystem::path jail(const std::filesystem::path& root, std::string_view rel, Error& err) const;
+    /// Lexical jail under @p root. Rejects symbolic links and reparse points
+    /// unless @p allow_final_symlink (delete/rename the link itself).
+    /// Does not follow links; missing leaf returns parent/filename when the
+    /// parent is a real directory inside the root.
+    /// @p allow_missing lets write/copy create nested paths whose parents do
+    /// not exist yet (still confined under @p root; no symlink follow).
+    std::filesystem::path jail(const std::filesystem::path& root, std::string_view rel, Error& err,
+                               bool allow_final_symlink = false, bool allow_missing = false) const;
     const Mount* find_mount(std::string_view name) const;
-    bool quota_blocks(const Caller& caller, const Resolved& resolved, std::uint64_t incoming,
-                      std::uint64_t replacing) const;
+    /// Process-local growth reservation. Releases on destroy.
+    struct QuotaHold {
+        QuotaHold() = default;
+        QuotaHold(const QuotaHold&) = delete;
+        QuotaHold& operator=(const QuotaHold&) = delete;
+        QuotaHold(QuotaHold&& other) noexcept;
+        QuotaHold& operator=(QuotaHold&& other) noexcept;
+        ~QuotaHold();
+        void release();
+        std::string owner;
+        std::uint64_t bytes = 0;
+    };
+
+    /// Empty Error means allow. EDQUOT when over the cap; EIO when usage
+    /// cannot be measured (fail closed). When @p reserve_out is set, holds a
+    /// process-local reservation until the caller releases it.
+    Error check_quota(const Caller& caller, const Resolved& resolved, std::uint64_t incoming,
+                      std::uint64_t replacing, QuotaHold* reserve_out = nullptr) const;
 
     std::vector<Mount> mounts_;
     std::vector<Bind> binds_;
@@ -85,6 +146,15 @@ bool is_default_admin_id(std::string_view user_id);
 
 std::string sanitize_subpath(std::string_view input, Error& err);
 std::string sanitize_write_path(std::string_view subpath, bool is_directory);
+
+bool mount_name_ok(std::string_view name);
+std::string object_filename(std::string_view scope, std::string_view mount, std::string_view relative);
+std::filesystem::path cache_root(const std::filesystem::path& profile);
+std::filesystem::path workspace_root(const std::filesystem::path& profile);
+std::filesystem::path confine_local(const std::filesystem::path& root, std::string_view key, Error& err);
+std::filesystem::path make_cache_temp(const std::filesystem::path& directory);
+bool publish_local(const std::filesystem::path& incoming, const std::filesystem::path& dest, Error& err);
+void discard_incoming(const std::filesystem::path& incoming);
 bool match_glob(std::string_view pattern, std::string_view text);
 
 Range parse_range(std::string_view text, std::uint64_t size);

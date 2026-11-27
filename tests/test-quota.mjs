@@ -3,7 +3,7 @@
  * Quota predicates from vfs-quota.test.ts, plus one real home write.
  * Cached admin roles stay a host callback, so that mock is not ported.
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssert, finish, requireExe, run } from './commons.mjs';
@@ -44,9 +44,14 @@ const canon = run(['errno', 'EFORBIDDEN', '--canonical']);
 assert(canon.json?.code === 'EACCES', 'EFORBIDDEN canonicalizes to EACCES');
 const guessed = run(['errno', '--guess', 'EDQUOT: quota exceeded']);
 assert(guessed.json?.code === 'EDQUOT', 'guess errno from a message');
+const atCap = run(['quota', '--used', '100', '--incoming', '1', '--limit', '100']);
+assert(atCap.json?.exceed === true, 'used at the limit blocks any growth');
+const wrapSafe = run(['quota', '--used', '90', '--incoming', '20', '--limit', '100', '--replacing', '0']);
+assert(wrapSafe.json?.exceed === true, 'growth checked without unsigned wrap');
+
 const table = [
   ['ENOENT', 404], ['ENOTDIR', 404], ['EACCES', 403], ['EISDIR', 400], ['EINVAL', 400],
-  ['EEXIST', 409], ['EFBIG', 413], ['EIO', 500],
+  ['EEXIST', 409], ['EFBIG', 413], ['EGRANT', 403], ['ECANCELLED', 499], ['EPERM', 403], ['EIO', 500],
 ];
 for (const [code, status] of table) {
   const row = run(['errno', code]);
@@ -59,7 +64,7 @@ const assets = join(dir, 'assets');
 mkdirSync(storage);
 mkdirSync(assets);
 writeFileSync(join(dir, 'vfs.json'), JSON.stringify([
-  { name: 'root', type: 'fs', path: storage },
+  { name: 'root', type: 'fs', path: storage, isPublic: true },
   { name: 'assets', type: 'fs', path: assets },
 ]));
 writeFileSync(join(dir, 'binds.json'), JSON.stringify([
@@ -72,6 +77,19 @@ const blocked = run([...base, 'write', 'home', 'big.txt', '--data', '0123456789'
 assert(blocked.json?.status === 507 && blocked.json?.code === 'EDQUOT', `home write over the cap is EDQUOT (got ${blocked.stdout})`);
 const via = run([...base, 'write', 'home', 'assets/via.txt', '--data', '0123456789'], { env });
 assert(via.status === 0, `bind write does not count against home (got ${via.stdout} ${via.stderr})`);
+
+writeFileSync(join(assets, 'move-me.txt'), '0123456789');
+const movedIn = run([...base, 'mv', 'assets', 'move-me.txt', 'home', 'from-assets.txt'], { env });
+assert(movedIn.json?.status === 507 && movedIn.json?.code === 'EDQUOT',
+  `mv into home over the cap is EDQUOT (got ${movedIn.stdout})`);
+assert(existsSync(join(assets, 'move-me.txt')), 'failed mv left the source');
+
+const tiny = String(1);
+const roomy = { VFS_QUOTA_DEFAULT_MB: tiny };
+const okHome = run([...base, 'write', 'home', 'ok.txt', '--data', 'x'], { env: roomy });
+assert(okHome.status === 0, `home write under the cap (got ${okHome.stdout})`);
+const renamed = run([...base, 'mv', 'home', 'ok.txt', 'home', 'ok-renamed.txt'], { env: roomy });
+assert(renamed.status === 0, `same-home rename does not re-count (got ${renamed.stdout})`);
 
 rmSync(dir, { recursive: true, force: true });
 finish(checks);

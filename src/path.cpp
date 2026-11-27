@@ -124,4 +124,56 @@ Range parse_range(std::string_view text, std::uint64_t size) {
     return r;
 }
 
+bool mount_name_ok(std::string_view name)
+{
+    return media::path::vfs_mount_name_ok(name);
+}
+
+std::string object_filename(std::string_view scope, std::string_view mount, std::string_view relative)
+{
+    return media::path::vfs_object_filename(scope, mount, relative);
+}
+
+std::filesystem::path cache_root(const std::filesystem::path& profile)
+{
+    return profile / "cache" / "vfs";
+}
+
+std::filesystem::path workspace_root(const std::filesystem::path& profile)
+{
+    return profile / "workspace" / "vfs";
+}
+
+std::filesystem::path confine_local(const std::filesystem::path& root, std::string_view key, Error& err)
+{
+    err = Error::ok();
+    std::string msg;
+    const auto path = media::path::confine_to_root(root, key, msg);
+    if (!msg.empty() || path.empty()) {
+        err = Error::make("EFORBIDDEN", msg.empty() ? "cache path is invalid" : msg);
+        return {};
+    }
+    return path;
+}
+
+std::filesystem::path make_cache_temp(const std::filesystem::path& directory)
+{
+    return media::path::make_cache_temp(directory);
+}
+
+bool publish_local(const std::filesystem::path& incoming, const std::filesystem::path& dest, Error& err)
+{
+    err = Error::ok();
+    std::string msg;
+    if (media::path::publish_file(incoming, dest, msg))
+        return true;
+    err = Error::make("EIO", msg.empty() ? "could not publish the downloaded file" : msg);
+    return false;
+}
+
+void discard_incoming(const std::filesystem::path& incoming)
+{
+    media::path::discard_file(incoming);
+}
+
 } // namespace pm::vfs

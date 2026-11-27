@@ -186,7 +186,7 @@ CopyResult Store::copy(const Caller& caller, const CopyRequest& request) const {
                 return false;
             }
             if (request.operation == "delete") return true;
-            auto dst_abs = jail(dst.mount.root, dst.rel, derr);
+            auto dst_abs = jail(dst.mount.root, dst.rel, derr, false, true);
             if (derr) {
                 result.error = std::move(derr);
                 return false;
@@ -227,7 +227,8 @@ CopyResult Store::copy(const Caller& caller, const CopyRequest& request) const {
                         result.error = std::move(derr);
                         return false;
                     }
-                    dst_abs = jail(dst.mount.root, dst.rel, derr);
+                    dst_abs = jail(dst.mount.root, dst.rel, derr, /*allow_final_symlink=*/false,
+                                   /*allow_missing=*/true);
                     if (derr) {
                         result.error = std::move(derr);
                         return false;
@@ -236,8 +237,10 @@ CopyResult Store::copy(const Caller& caller, const CopyRequest& request) const {
                 }
             }
             const auto incoming = static_cast<std::uint64_t>(fs::file_size(file_abs, ec));
-            if (quota_blocks(caller, dst, incoming, existing.exists ? existing.size : 0)) {
-                result.error = Error::make("EDQUOT", "Quota exceeded");
+            QuotaHold hold;
+            if (const auto qerr =
+                    check_quota(caller, dst, incoming, existing.exists ? existing.size : 0, &hold)) {
+                result.error = qerr;
                 return false;
             }
             fs::create_directories(dst_abs.parent_path(), ec);

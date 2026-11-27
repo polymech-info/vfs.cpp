@@ -1,0 +1,136 @@
+#pragma once
+
+#include <pm/vfs/ops/job.hpp>
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace pm::vfs::ops {
+
+struct DestInfo {
+    bool ok = false;
+    bool exists = false;
+    bool is_dir = false;
+    std::uint64_t size = 0;
+    std::int64_t mtime = 0;
+    std::string err;
+    Issue issue = Issue::None;
+};
+
+struct CopyResult {
+    bool ok = false;
+    bool cancelled = false;
+    std::string err;
+    std::uint64_t bytes = 0;
+    Issue issue = Issue::None;
+};
+
+struct CopyNode {
+    std::string src;
+    std::string dest;
+    bool is_dir = false;
+    std::uint64_t size = 0;
+};
+
+struct CollectFault {
+    Issue issue = Issue::Failed;
+    std::string src;
+    std::string dest;
+    std::string detail;
+};
+
+struct CollectResult {
+    std::vector<CopyNode> nodes;
+    std::vector<CollectFault> faults;
+    std::string err;
+    Issue issue = Issue::None;
+    /// User cancelled, or a fault handler stopped the walk.
+    bool cancelled = false;
+};
+
+/// What the queue wants the walker to do with a listing failure.
+enum class CollectAction { Continue, Skip, Retry, Stop };
+
+/// Optional callbacks for a long tree walk. Empty functions keep the old
+/// "collect every fault, then return" behaviour.
+struct CollectHooks {
+    /// false stops the walk between directory entries.
+    std::function<bool()> poll;
+    /// Current path while a directory is still being listed. Does not count.
+    std::function<void(std::string_view path)> touch;
+    /// A path accepted into the plan. false stops the walk.
+    std::function<bool(std::string_view path, bool is_dir)> visit;
+    /// Stat or list failure. Retry repeats that one step.
+    std::function<CollectAction(
+        Issue issue,
+        std::string_view src,
+        std::string_view dest,
+        std::string_view detail)> fault;
+};
+
+[[nodiscard]] Issue issue_from_error(const std::error_code& ec);
+
+using ByteProgress = std::function<void(std::uint64_t have, std::uint64_t total)>;
+using CancelCheck = std::function<bool()>;
+
+[[nodiscard]] DestInfo dest_stat(std::string_view uri);
+[[nodiscard]] std::string leaf_name(std::string_view uri);
+[[nodiscard]] std::string join_dest(std::string_view dest_folder, std::string_view leaf);
+[[nodiscard]] std::string suggest_rename(std::string_view dest_uri);
+[[nodiscard]] CopyResult ensure_dir(std::string_view uri);
+/// Create an empty file. Parent folders are created. Existing file is overwritten.
+[[nodiscard]] CopyResult create_empty_file(std::string_view uri);
+/// `take` is this path. `descend` is a directory the walk must still enter
+/// so a later include rule can recover a child.
+struct FilterChoice {
+    bool take = true;
+    bool descend = true;
+};
+
+/// Include/exclude globs, then project ignores, then ordered rules.
+/// Directories still pass an include glob so the walk can reach matching files.
+[[nodiscard]] FilterChoice filter_choice(
+    std::string_view path,
+    bool is_dir,
+    const FilterSpec& filter);
+[[nodiscard]] bool filter_accepts(
+    std::string_view path,
+    bool is_dir,
+    const FilterSpec& filter);
+[[nodiscard]] CollectResult collect_copy_nodes(
+    std::string_view src,
+    std::string_view dest_folder,
+    const FilterSpec& filter = {},
+    const CollectHooks& hooks = {});
+/// Re-walk one failed src at its planned dest (retry after Skip/Retry consent).
+[[nodiscard]] CollectResult collect_copy_at(
+    std::string_view src,
+    std::string_view dest,
+    const FilterSpec& filter = {},
+    const CollectHooks& hooks = {});
+/// How an existing destination file should be written.
+enum class CopyWriteMode {
+    /// Truncate / replace via `.part` then promote (default).
+    Replace,
+    /// Append the whole source after the existing dest bytes (MC Append).
+    Append,
+    /// Seek source to dest.size and continue writing (MC Reget).
+    Reget,
+};
+
+[[nodiscard]] CopyResult copy_file(
+    std::string_view src,
+    std::string_view dest_file,
+    ByteProgress on_progress = {},
+    CancelCheck cancel = {},
+    CopyWriteMode write_mode = CopyWriteMode::Replace);
+/// Delete one file or an empty folder. Missing path is ok.
+[[nodiscard]] CopyResult remove_uri(std::string_view uri);
+/// Same-volume local rename. Other pairs leave `ok` false without failing the job.
+[[nodiscard]] CopyResult rename_uri(std::string_view src, std::string_view dest);
+
+} // namespace pm::vfs::ops

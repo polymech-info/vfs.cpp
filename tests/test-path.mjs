@@ -3,7 +3,7 @@
  * Port of the pm-pics path-sanitizer cases. The jail symlink case is the
  * local half of the TS resolvePath check.
  */
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssert, finish, requireExe, run } from './commons.mjs';
@@ -54,7 +54,12 @@ try {
 }
 if (linked) {
   const escaped = run(['--config', join(root, 'vfs.json'), 'read', 'box', 'escape.txt']);
-  assert(escaped.status !== 0 && escaped.json?.status === 403, `symlink escape is forbidden (got ${escaped.stdout} ${escaped.stderr})`);
+  assert(escaped.status !== 0 && (escaped.json?.status === 403 || escaped.json?.code === 'ELOOP'), `symlink escape is forbidden (got ${escaped.stdout} ${escaped.stderr})`);
+  const listed = run(['--config', join(root, 'vfs.json'), 'ls', 'box']);
+  assert(listed.status === 0 && (listed.json?.entries || []).some((e) => e.name === 'escape.txt'), 'symlink appears in listing without following');
+  const rmLink = run(['--config', join(root, 'vfs.json'), 'rm', 'box', 'escape.txt']);
+  assert(rmLink.status === 0, `rm deletes the symlink itself (got ${rmLink.stdout})`);
+  assert(existsSync(outside), 'rm symlink does not delete the outside target');
 }
 rmSync(root, { recursive: true, force: true });
 
