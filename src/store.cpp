@@ -1,11 +1,15 @@
 #include "pm/vfs/store.hpp"
+#include "pm/vfs/native.hpp"
 
 #include "path_sanitizer.hpp"
 #include "string_utils.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cctype>
 #include <cerrno>
@@ -16,6 +20,7 @@
 #include <set>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -262,24 +267,52 @@ Node make_node(const std::string& rel, const fs::path& abs) {
     const auto st = fs::symlink_status(abs, ec);
     if (ec) {
         n.type = "file";
+        n.metadata_valid = META_TYPE;
         n.mime = mime_for(n.name, false);
+        n.metadata_valid |= META_MIME;
         return n;
     }
     if (fs::is_symlink(st)) {
         n.type = "file";
         n.mime = "inode/symlink";
         n.mtime = mtime_ms(abs);
+        n.metadata_valid = META_TYPE | META_MIME | META_MTIME;
         return n;
     }
     const bool dir = fs::is_directory(st);
     n.type = dir ? "dir" : "file";
     n.mime = mime_for(n.name, dir);
+    n.metadata_valid = META_TYPE | META_MIME;
     if (!dir && fs::is_regular_file(st)) {
         const auto sz = fs::file_size(abs, ec);
-        if (!ec)
+        if (!ec) {
             n.size = static_cast<std::uint64_t>(sz);
+            n.metadata_valid |= META_SIZE;
+        }
+    } else if (dir) {
+        n.metadata_valid |= META_SIZE; // directories report size 0 explicitly
     }
     n.mtime = mtime_ms(abs);
+    n.metadata_valid |= META_MTIME;
+    return n;
+}
+
+/// Name + type only. Uses directory_entry type hints; no size/mtime syscalls.
+Node make_basic_node(const std::string& rel, bool is_dir, bool is_symlink)
+{
+    Node n;
+    n.name = media::strutil::path_leaf(rel);
+    n.path = rel;
+    n.parent = parent_of(rel);
+    if (is_symlink) {
+        n.type = "file";
+        n.mime = "inode/symlink";
+        n.metadata_valid = META_TYPE | META_MIME;
+        return n;
+    }
+    n.type = is_dir ? "dir" : "file";
+    n.mime = mime_for(n.name, is_dir);
+    n.metadata_valid = META_TYPE | META_MIME;
     return n;
 }
 
@@ -442,6 +475,134 @@ void release_quota_reservation(const std::string& owner, std::uint64_t bytes) {
 std::string env_or(const char* key) {
     const char* v = std::getenv(key);
     return v ? std::string(v) : std::string{};
+}
+
+// ── Process-local directory list snapshots (TTL + single-flight) ────────────
+// Keyed by caller.user_id + mount + virtual path + glob + abs dir. Never share
+// one user's listing with another. Mutations mark the parent dir dirty.
+
+constexpr auto k_list_snap_ttl = std::chrono::seconds(30);
+constexpr std::size_t k_list_snap_max_entries = 50'000;
+constexpr std::size_t k_list_snap_max_slots = 32;
+
+struct ListSnapEntry {
+    std::string name;
+    bool is_dir = false;
+    bool is_symlink = false;
+    bool type_known = false;
+    bool size_known = false;
+    std::uint64_t size = 0;
+    bool mtime_known = false;
+    std::int64_t mtime_ms = 0;
+    bool virtual_bind = false;
+};
+
+struct ListSnapshot {
+    std::string id;
+    std::string cache_key;
+    std::string dir_abs;
+    std::vector<ListSnapEntry> entries;
+    std::chrono::steady_clock::time_point created {};
+    std::chrono::steady_clock::time_point build_started {};
+};
+
+struct ListSnapCache {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::unordered_map<std::string, std::shared_ptr<const ListSnapshot>> snaps;
+    std::unordered_set<std::string> building;
+    /// dir_abs → last dirtied time (invalidate + prevent stale publish).
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> dirtied;
+};
+
+ListSnapCache& list_snap_cache()
+{
+    static ListSnapCache cache;
+    return cache;
+}
+
+std::string make_list_snap_id()
+{
+    static std::atomic<std::uint64_t> seq {1};
+    const auto n = seq.fetch_add(1, std::memory_order_relaxed);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(n));
+    return buf;
+}
+
+std::string list_snap_key(const Caller& caller, std::string_view mount, std::string_view virtual_rel,
+                          std::string_view glob, const fs::path& abs)
+{
+    std::string key;
+    key.reserve(caller.user_id.size() + mount.size() + virtual_rel.size() + glob.size() + 64);
+    key.append(caller.user_id);
+    key.push_back('\0');
+    key.append(mount);
+    key.push_back('\0');
+    key.append(virtual_rel);
+    key.push_back('\0');
+    key.append(glob);
+    key.push_back('\0');
+    key.append(norm_generic(abs));
+    return key;
+}
+
+bool list_snap_fresh(const ListSnapshot& snap, const ListSnapCache& cache)
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (now - snap.created > k_list_snap_ttl)
+        return false;
+    const auto dit = cache.dirtied.find(snap.dir_abs);
+    if (dit != cache.dirtied.end() && dit->second > snap.build_started)
+        return false;
+    return true;
+}
+
+void list_snap_evict_locked(ListSnapCache& cache)
+{
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = cache.snaps.begin(); it != cache.snaps.end();) {
+        if (!it->second || !list_snap_fresh(*it->second, cache))
+            it = cache.snaps.erase(it);
+        else
+            ++it;
+    }
+    while (cache.snaps.size() > k_list_snap_max_slots) {
+        auto oldest = cache.snaps.begin();
+        for (auto it = cache.snaps.begin(); it != cache.snaps.end(); ++it) {
+            if (it->second->created < oldest->second->created)
+                oldest = it;
+        }
+        cache.snaps.erase(oldest);
+    }
+}
+
+void note_listing_changed(const fs::path& entry_abs)
+{
+    if (entry_abs.empty())
+        return;
+    std::error_code ec;
+    const auto canon = fs::weakly_canonical(entry_abs, ec);
+    const fs::path& path = ec ? entry_abs : canon;
+    const std::string self = norm_generic(path);
+    const std::string parent = norm_generic(path.parent_path());
+    const auto now = std::chrono::steady_clock::now();
+    auto& cache = list_snap_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cache.dirtied[self] = now;
+    if (!parent.empty())
+        cache.dirtied[parent] = now;
+    for (auto it = cache.snaps.begin(); it != cache.snaps.end();) {
+        if (!it->second) {
+            it = cache.snaps.erase(it);
+            continue;
+        }
+        const auto& d = it->second->dir_abs;
+        if (d == self || d == parent)
+            it = cache.snaps.erase(it);
+        else
+            ++it;
+    }
 }
 
 } // namespace
@@ -887,7 +1048,8 @@ std::vector<MountInfo> Store::mounts() const {
 }
 
 ListResult Store::list(const Caller& caller, std::string_view mount, std::string_view subpath,
-                       std::string_view glob, std::size_t limit, std::string_view after) const {
+                       std::string_view glob, std::size_t limit, std::string_view after,
+                       ListDetail detail) const {
     ListResult result;
     Error err;
     auto resolved = resolve(caller, mount, subpath, false, err);
@@ -915,73 +1077,173 @@ ListResult Store::list(const Caller& caller, std::string_view mount, std::string
         result.error = Error::make("ENOTDIR", "Not found");
         return result;
     }
-    // Ordinary browsing does not apply .gitignore (that stays for indexing hosts).
-    // Security exclusions still hide sensitive names.
-    for (fs::directory_iterator it(abs, fs::directory_options::skip_permission_denied, ec), end;
-         !ec && it != end; it.increment(ec)) {
-        if (ec)
-            break;
-        const auto name = media::path::path_to_utf8(it->path().filename());
-        if (is_excluded_name(name))
-            continue;
-        if (!glob.empty() && !match_glob(glob, name))
-            continue;
-        std::error_code sec;
-        if (it->is_symlink(sec)) {
-            // List the link as a row; do not follow it out of the mount.
-            result.entries.push_back(make_node(join_rel2(resolved.virtual_rel, name), it->path()));
-            continue;
-        }
-        result.entries.push_back(make_node(join_rel2(resolved.virtual_rel, name), it->path()));
-    }
-    if (ec && ec != std::errc::no_such_file_or_directory) {
-        result.error = Error::make("EIO", ec.message());
-        result.entries.clear();
-        return result;
-    }
-    if (!resolved.is_bind) {
-        std::set<std::string> names;
-        for (const auto& n : result.entries)
-            names.insert(n.name);
-        const auto here = trim_slashes(resolved.virtual_rel);
-        for (const auto& b : binds_) {
-            if (b.target_mount != std::string(mount) && b.target_mount != resolved.requested_mount)
-                continue;
-            const auto bind_path = trim_slashes(b.target_path);
-            std::string child;
-            if (here.empty()) {
-                if (bind_path.empty())
-                    continue;
-                child = bind_path.substr(0, bind_path.find('/'));
-            } else if (bind_path.rfind(here + "/", 0) == 0) {
-                auto rest = bind_path.substr(here.size() + 1);
-                child = rest.substr(0, rest.find('/'));
+
+    const std::string dir_abs = norm_generic(abs);
+    const std::string cache_key =
+        list_snap_key(caller, mount, resolved.virtual_rel, glob, abs);
+    std::shared_ptr<const ListSnapshot> snap;
+
+    {
+        auto& cache = list_snap_cache();
+        std::unique_lock<std::mutex> lock(cache.mu);
+        list_snap_evict_locked(cache);
+        for (;;) {
+            const auto hit = cache.snaps.find(cache_key);
+            if (hit != cache.snaps.end() && hit->second && list_snap_fresh(*hit->second, cache)) {
+                snap = hit->second;
+                break;
             }
-            if (child.empty() || names.count(child))
+            if (!cache.building.count(cache_key))
+                break;
+            cache.cv.wait(lock);
+        }
+        if (!snap)
+            cache.building.insert(cache_key);
+    }
+
+    if (!snap) {
+        auto built = std::make_shared<ListSnapshot>();
+        built->cache_key = cache_key;
+        built->dir_abs = dir_abs;
+        built->build_started = std::chrono::steady_clock::now();
+        built->id = make_list_snap_id();
+
+        // Pass 1: native enumeration. resolve() already jailed this caller.
+        std::vector<NativeDirEntry> native_rows;
+        Error enum_err = native_enumerate(abs, native_rows);
+        if (enum_err) {
+            auto& cache = list_snap_cache();
+            std::lock_guard<std::mutex> lock(cache.mu);
+            cache.building.erase(cache_key);
+            cache.cv.notify_all();
+            result.error = enum_err;
+            return result;
+        }
+        built->entries.reserve(native_rows.size());
+        for (auto& ne : native_rows) {
+            if (is_excluded_name(ne.name))
                 continue;
-            if (!glob.empty() && !match_glob(glob, child))
+            if (!glob.empty() && !match_glob(glob, ne.name))
                 continue;
+            ListSnapEntry row;
+            row.name = std::move(ne.name);
+            row.is_dir = ne.is_dir;
+            row.is_symlink = ne.is_symlink;
+            row.type_known = ne.type_known;
+            row.size_known = ne.size_known;
+            row.size = ne.size;
+            row.mtime_known = ne.mtime_known;
+            row.mtime_ms = ne.mtime_ms;
+            if (!row.type_known) {
+                std::error_code sec;
+                const auto st = fs::symlink_status(abs / row.name, sec);
+                if (!sec) {
+                    row.is_symlink = fs::is_symlink(st);
+                    row.is_dir = !row.is_symlink && fs::is_directory(st);
+                    row.type_known = true;
+                }
+            }
+            built->entries.push_back(std::move(row));
+        }
+        if (!resolved.is_bind) {
+            std::set<std::string> names;
+            for (const auto& L : built->entries)
+                names.insert(L.name);
+            const auto here = trim_slashes(resolved.virtual_rel);
+            for (const auto& b : binds_) {
+                if (b.target_mount != std::string(mount) && b.target_mount != resolved.requested_mount)
+                    continue;
+                const auto bind_path = trim_slashes(b.target_path);
+                std::string child;
+                if (here.empty()) {
+                    if (bind_path.empty())
+                        continue;
+                    child = bind_path.substr(0, bind_path.find('/'));
+                } else if (bind_path.rfind(here + "/", 0) == 0) {
+                    auto rest = bind_path.substr(here.size() + 1);
+                    child = rest.substr(0, rest.find('/'));
+                }
+                if (child.empty() || names.count(child))
+                    continue;
+                if (!glob.empty() && !match_glob(glob, child))
+                    continue;
+                ListSnapEntry row;
+                row.name = child;
+                row.is_dir = true;
+                row.type_known = true;
+                row.virtual_bind = true;
+                built->entries.push_back(std::move(row));
+                names.insert(child);
+            }
+        }
+        std::sort(built->entries.begin(), built->entries.end(),
+                  [](const ListSnapEntry& a, const ListSnapEntry& b) { return a.name < b.name; });
+        built->created = std::chrono::steady_clock::now();
+
+        auto& cache = list_snap_cache();
+        std::lock_guard<std::mutex> lock(cache.mu);
+        cache.building.erase(cache_key);
+        const bool too_large = built->entries.size() > k_list_snap_max_entries;
+        const auto dit = cache.dirtied.find(dir_abs);
+        const bool stale =
+            dit != cache.dirtied.end() && dit->second > built->build_started;
+        if (!too_large && !stale) {
+            cache.snaps[cache_key] = built;
+            list_snap_evict_locked(cache);
+        }
+        snap = std::move(built);
+        cache.cv.notify_all();
+    }
+
+    result.snapshot = snap->id;
+    result.total = snap->entries.size();
+
+    // Page from the snapshot (no re-walk).
+    std::size_t begin = 0;
+    if (!after.empty()) {
+        // First name strictly greater than @p after (same as erase name <= after).
+        const auto it = std::upper_bound(
+            snap->entries.begin(), snap->entries.end(), after,
+            [](std::string_view cursor, const ListSnapEntry& e) { return cursor < e.name; });
+        begin = static_cast<std::size_t>(it - snap->entries.begin());
+    }
+    std::size_t end = snap->entries.size();
+    if (limit > 0 && begin + limit < end) {
+        end = begin + limit;
+        result.next = snap->entries[end - 1].name;
+    }
+
+    // Pass 2: enrich only the page.
+    const auto here = trim_slashes(resolved.virtual_rel);
+    result.entries.reserve(end - begin);
+    for (std::size_t i = begin; i < end; ++i) {
+        const auto& L = snap->entries[i];
+        const std::string rel = join_rel2(resolved.virtual_rel, L.name);
+        if (L.virtual_bind) {
             Node n;
-            n.name = child;
-            n.path = join_rel2(here, child);
+            n.name = L.name;
+            n.path = join_rel2(here, L.name);
             n.parent = here.empty() ? "." : here;
             n.type = "dir";
             n.mime = "inode/directory";
-            n.mtime = 0;
-            result.entries.push_back(n);
-            names.insert(child);
+            n.metadata_valid = META_TYPE | META_MIME | META_SIZE;
+            result.entries.push_back(std::move(n));
+            continue;
         }
-    }
-    std::sort(result.entries.begin(), result.entries.end(),
-              [](const Node& a, const Node& b) { return a.name < b.name; });
-    if (!after.empty()) {
-        result.entries.erase(std::remove_if(result.entries.begin(), result.entries.end(),
-                                            [&](const Node& n) { return n.name <= after; }),
-                             result.entries.end());
-    }
-    if (limit > 0 && result.entries.size() > limit) {
-        result.next = result.entries[limit - 1].name;
-        result.entries.resize(limit);
+        if (detail == ListDetail::Basic) {
+            result.entries.push_back(make_basic_node(rel, L.is_dir, L.is_symlink));
+            continue;
+        }
+        const fs::path child_abs = abs / L.name;
+        if (L.is_symlink || !L.type_known || !L.size_known || !L.mtime_known) {
+            result.entries.push_back(make_node(rel, child_abs));
+            continue;
+        }
+        Node n = make_basic_node(rel, L.is_dir, false);
+        n.size = L.size;
+        n.mtime = L.mtime_ms;
+        n.metadata_valid |= META_SIZE | META_MTIME;
+        result.entries.push_back(std::move(n));
     }
     return result;
 }
@@ -1037,9 +1299,17 @@ ReadResult Store::read(const Caller& caller, std::string_view mount, std::string
             result.content_range = "bytes */" + std::to_string(file_size);
             return result;
         }
-        start = (std::min)(range.start, file_size - 1);
+        // Out-of-bounds start must 416 — do not clamp into the last byte.
+        if (range.start >= file_size) {
+            result.error = Error::make("EINVAL", "Range not satisfiable");
+            result.error.status = 416;
+            result.status = 416;
+            result.content_range = "bytes */" + std::to_string(file_size);
+            return result;
+        }
+        start = range.start;
         end = (std::min)(range.end, file_size - 1);
-        if (start > end || start >= file_size) {
+        if (start > end) {
             result.error = Error::make("EINVAL", "Range not satisfiable");
             result.error.status = 416;
             result.status = 416;
@@ -1211,15 +1481,17 @@ NodeResult Store::write(const Caller& caller, std::string_view mount, std::strin
     }
     Error meta_err;
     auto abs = jail(resolved.mount.root, resolved.rel, meta_err);
-    if (!meta_err)
+    if (!meta_err) {
         result.node = make_node(resolved.virtual_rel, abs);
-    else {
+        note_listing_changed(abs);
+    } else {
         result.node.path = resolved.virtual_rel;
         result.node.name = media::strutil::path_leaf(resolved.virtual_rel);
         result.node.parent = parent_of(resolved.virtual_rel);
         result.node.type = "file";
         result.node.mime = mime_for(result.node.name, false);
         result.node.size = bytes.size();
+        note_listing_changed(resolved.mount.root / resolved.rel);
     }
     result.node.size = bytes.size();
     return result;
@@ -1296,14 +1568,16 @@ NodeResult Store::touch(const Caller& caller, std::string_view mount, std::strin
     }
     Error meta_err;
     auto abs = jail(resolved.mount.root, resolved.rel, meta_err);
-    if (!meta_err)
+    if (!meta_err) {
         result.node = make_node(resolved.virtual_rel, abs);
-    else {
+        note_listing_changed(abs);
+    } else {
         result.node.path = resolved.virtual_rel;
         result.node.name = media::strutil::path_leaf(resolved.virtual_rel);
         result.node.parent = parent_of(resolved.virtual_rel);
         result.node.type = "file";
         result.node.mime = mime_for(result.node.name, false);
+        note_listing_changed(resolved.mount.root / resolved.rel);
     }
     return result;
 }
@@ -1348,14 +1622,16 @@ NodeResult Store::mkdir(const Caller& caller, std::string_view mount, std::strin
     }
     Error meta_err;
     auto abs = jail(resolved.mount.root, resolved.rel, meta_err);
-    if (!meta_err)
+    if (!meta_err) {
         result.node = make_node(resolved.virtual_rel, abs);
-    else {
+        note_listing_changed(abs);
+    } else {
         result.node.path = resolved.virtual_rel;
         result.node.name = media::strutil::path_leaf(resolved.virtual_rel);
         result.node.parent = parent_of(resolved.virtual_rel);
         result.node.type = "dir";
         result.node.mime = "inode/directory";
+        note_listing_changed(resolved.mount.root / resolved.rel);
     }
     return result;
 }
@@ -1422,27 +1698,41 @@ Error Store::remove(const Caller& caller, std::string_view mount, std::string_vi
     if (err)
         return err;
     const auto leaf = NativeDir::leaf_name(resolved.rel);
+    Error jail_err;
+    auto abs = jail(resolved.mount.root, resolved.rel, jail_err, /*allow_final_symlink=*/true);
     // Symlinks and files: unlink without following.
     const auto u = parent.unlink(leaf);
-    if (!u)
+    if (!u) {
+        if (!jail_err)
+            note_listing_changed(abs);
+        else
+            note_listing_changed(resolved.mount.root / resolved.rel);
         return Error::ok();
+    }
     if (u.code == "ENOENT")
         return u;
     const auto r = parent.rmdir(leaf);
-    if (!r)
+    if (!r) {
+        if (!jail_err)
+            note_listing_changed(abs);
+        else
+            note_listing_changed(resolved.mount.root / resolved.rel);
         return Error::ok();
+    }
     if (!recursive) {
         if (r.code == "ENOTEMPTY")
             return r;
         return u.code == "EISDIR" ? r : u;
     }
     // Recursive: path walk after nofollow jail of the directory.
-    auto abs = jail(resolved.mount.root, resolved.rel, err, /*allow_final_symlink=*/true);
-    if (err)
-        return err;
+    if (jail_err)
+        return jail_err;
     if (is_physical_mount_root(resolved.mount.root, abs))
         return Error::make("EPERM", "cannot delete shared-folder root");
-    return remove_tree(abs, resolved.mount.root, ctx);
+    const auto tree_err = remove_tree(abs, resolved.mount.root, ctx);
+    if (!tree_err)
+        note_listing_changed(abs);
+    return tree_err;
 }
 
 NodeResult Store::relocate(const Caller& caller, std::string_view from_mount, std::string_view from_path,
@@ -1572,6 +1862,13 @@ NodeResult Store::relocate(const Caller& caller, std::string_view from_mount, st
         result.node.parent = parent_of(dst.virtual_rel);
         result.node.type = "file";
         result.node.mime = mime_for(result.node.name, false);
+    }
+    if (!jail_err) {
+        note_listing_changed(src_abs);
+        note_listing_changed(final_abs.empty() ? dst_abs : final_abs);
+    } else {
+        note_listing_changed(src.mount.root / src.rel);
+        note_listing_changed(dst.mount.root / dst.rel);
     }
     return result;
 }

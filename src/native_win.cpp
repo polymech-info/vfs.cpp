@@ -767,4 +767,76 @@ Error native_mkdir_p(const std::filesystem::path& root, std::string_view rel)
     return parent.mkdir(NativeDir::leaf_name(rel));
 }
 
+Error native_enumerate(const std::filesystem::path& dir, std::vector<NativeDirEntry>& out)
+{
+    out.clear();
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(dir, ec);
+    if (ec)
+        return Error::make(ec == std::errc::no_such_file_or_directory ? "ENOENT" : "EIO",
+                           ec == std::errc::no_such_file_or_directory ? "Not found" : ec.message());
+    if (std::filesystem::is_symlink(status))
+        return Error::make("ELOOP", "symbolic links are not allowed");
+    if (!std::filesystem::is_directory(status))
+        return Error::make("ENOTDIR", "Not a directory");
+
+    const auto pattern = (dir / "*").wstring();
+    WIN32_FIND_DATAW data {};
+    const HANDLE find = FindFirstFileExW(
+        pattern.c_str(),
+        FindExInfoBasic,
+        &data,
+        FindExSearchNameMatch,
+        nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
+    if (find == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_NO_MORE_FILES)
+            return Error::ok();
+        return Error::make("EIO", "FindFirstFileExW failed");
+    }
+
+    out.reserve(256);
+    do {
+        if (data.cFileName[0] == L'.'
+            && (data.cFileName[1] == L'\0'
+                || (data.cFileName[1] == L'.' && data.cFileName[2] == L'\0')))
+            continue;
+        NativeDirEntry row;
+        {
+            const auto u8 = std::filesystem::path(data.cFileName).u8string();
+            row.name.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+        }
+        const DWORD attrs = data.dwFileAttributes;
+        row.is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        row.is_symlink = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        row.type_known = true;
+        if (!row.is_dir) {
+            const auto hi = static_cast<std::uint64_t>(data.nFileSizeHigh);
+            const auto lo = static_cast<std::uint64_t>(data.nFileSizeLow);
+            row.size = (hi << 32) | lo;
+            row.size_known = true;
+        } else {
+            row.size = 0;
+            row.size_known = true;
+        }
+        ULARGE_INTEGER ticks {};
+        ticks.LowPart = data.ftLastWriteTime.dwLowDateTime;
+        ticks.HighPart = data.ftLastWriteTime.dwHighDateTime;
+        // FILETIME → Unix ms: subtract 1601–1970 epoch and convert 100ns → ms.
+        if (ticks.QuadPart >= 116444736000000000ULL) {
+            row.mtime_ms =
+                static_cast<std::int64_t>((ticks.QuadPart - 116444736000000000ULL) / 10000ULL);
+            row.mtime_known = true;
+        }
+        out.push_back(std::move(row));
+    } while (FindNextFileW(find, &data));
+
+    const DWORD end = GetLastError();
+    FindClose(find);
+    if (end != ERROR_NO_MORE_FILES && end != ERROR_SUCCESS)
+        return Error::make("EIO", "FindNextFileW failed");
+    return Error::ok();
+}
+
 } // namespace pm::vfs

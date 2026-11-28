@@ -8,6 +8,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace pm::vfs {
 
@@ -94,5 +95,22 @@ private:
 
 /// Create every directory along @p rel (nofollow). Equivalent to mkdir -p.
 Error native_mkdir_p(const std::filesystem::path& root, std::string_view rel);
+
+/// One child from @ref native_enumerate. Windows FindFirstFileEx often fills
+/// size/mtime for free; POSIX readdir usually only type (via d_type).
+struct NativeDirEntry {
+    std::string name;
+    bool is_dir = false;
+    bool is_symlink = false;
+    bool type_known = false;
+    bool size_known = false;
+    std::uint64_t size = 0;
+    bool mtime_known = false;
+    std::int64_t mtime_ms = 0;
+};
+
+/// Lightweight directory enumeration. Skips `.` / `..`. Does not follow the
+/// directory itself — caller must have jailed/verified @p dir.
+Error native_enumerate(const std::filesystem::path& dir, std::vector<NativeDirEntry>& out);
 
 } // namespace pm::vfs

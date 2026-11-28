@@ -148,8 +148,11 @@ int serve_http(const Store& store, const std::string& host, int port) {
             } catch (...) {
             }
         }
+        pm::vfs::ListDetail detail = pm::vfs::ListDetail::Details;
+        if (req.has_param("detail") && req.get_param_value("detail") == "basic")
+            detail = pm::vfs::ListDetail::Basic;
         auto listed = store.list(caller_from(req), loc.mount, loc.path, req.get_param_value("glob"),
-                                 limit, req.get_param_value("after"));
+                                 limit, req.get_param_value("after"), detail);
         if (listed.error) return send_error(res, listed.error);
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& node : listed.entries) arr.push_back(node_json(node));

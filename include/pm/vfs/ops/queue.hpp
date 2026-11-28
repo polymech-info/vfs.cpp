@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -82,7 +83,8 @@ private:
     };
     struct ProgressGate {
         std::chrono::steady_clock::time_point last{};
-        int last_pct = -1;
+        int last_pct = -2;
+        std::uint64_t last_bytes = (std::numeric_limits<std::uint64_t>::max)();
     };
 
     mutable std::mutex m_mu;

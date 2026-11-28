@@ -461,4 +461,57 @@ Error native_mkdir_p(const std::filesystem::path& root, std::string_view rel)
     return parent.mkdir(NativeDir::leaf_name(rel));
 }
 
+Error native_enumerate(const std::filesystem::path& dir, std::vector<NativeDirEntry>& out)
+{
+    out.clear();
+    DIR* dp = ::opendir(dir.c_str());
+    if (!dp) {
+        if (errno == ENOENT)
+            return Error::make("ENOENT", "Not found");
+        if (errno == ENOTDIR)
+            return Error::make("ENOTDIR", "Not a directory");
+        return map_errno(errno);
+    }
+
+    out.reserve(256);
+    while (true) {
+        errno = 0;
+        const dirent* ent = ::readdir(dp);
+        if (!ent) {
+            if (errno != 0) {
+                const auto e = map_errno(errno);
+                ::closedir(dp);
+                return e;
+            }
+            break;
+        }
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0)
+            continue;
+        NativeDirEntry row;
+        row.name = ent->d_name;
+#if defined(_DIRENT_HAVE_D_TYPE) || defined(DT_UNKNOWN)
+        switch (ent->d_type) {
+        case DT_DIR:
+            row.is_dir = true;
+            row.type_known = true;
+            break;
+        case DT_LNK:
+            row.is_symlink = true;
+            row.type_known = true;
+            break;
+        case DT_REG:
+            row.type_known = true;
+            break;
+        case DT_UNKNOWN:
+        default:
+            break;
+        }
+#endif
+        // Size/mtime require fstatat — left for Store Details pass.
+        out.push_back(std::move(row));
+    }
+    ::closedir(dp);
+    return Error::ok();
+}
+
 } // namespace pm::vfs

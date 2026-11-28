@@ -62,9 +62,13 @@ public:
 
     /// @p limit 0 means no page cap. @p after skips names lexicographically
     /// less than or equal to the cursor (from a prior @c ListResult::next).
+    /// Names are collected and sorted before metadata enrichment; only the
+    /// returned page is detailed when @p detail is Details. Process-local
+    /// snapshot cache (TTL + single-flight) avoids re-walking for later pages;
+    /// keyed by caller + mount + path + glob (never shared across users).
     ListResult list(const Caller& caller, std::string_view mount, std::string_view subpath,
                     std::string_view glob = {}, std::size_t limit = 0,
-                    std::string_view after = {}) const;
+                    std::string_view after = {}, ListDetail detail = ListDetail::Details) const;
     NodeResult stat(const Caller& caller, std::string_view mount, std::string_view subpath) const;
     ReadResult read(const Caller& caller, std::string_view mount, std::string_view subpath,
                     const Range& range = {}) const;

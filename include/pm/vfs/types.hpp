@@ -14,6 +14,22 @@ struct Caller {
     std::string user_id;
 };
 
+/// Which Node fields are known. size/mtime 0 with the bit unset means unknown,
+/// not an empty/epoch file.
+enum MetadataField : std::uint32_t {
+    META_TYPE = 1u << 0,
+    META_SIZE = 1u << 1,
+    META_MTIME = 1u << 2,
+    META_MIME = 1u << 3,
+};
+
+enum class ListDetail : std::uint8_t {
+    /// Name + type (+ path). Skip size/mtime/mime enrichment.
+    Basic = 0,
+    /// Full filesystem metadata for the returned page.
+    Details = 1,
+};
+
 struct Node {
     std::string name;
     std::string path;
@@ -22,6 +38,7 @@ struct Node {
     std::string mime;
     std::string parent;
     std::string type;
+    std::uint32_t metadata_valid = 0;
 };
 
 struct MountInfo {
@@ -67,6 +84,10 @@ struct ListResult {
     std::vector<Node> entries;
     /// Opaque cursor for the next page (`after=<next>`). Empty when complete.
     std::string next;
+    /// Short-lived directory snapshot id (same across pages until TTL / mutate).
+    std::string snapshot;
+    /// Matching entry count in the snapshot (before @c after / @c limit paging).
+    std::size_t total = 0;
     /// Optional caller capabilities for this folder (`list`/`stat`/`read`/…).
     /// Empty when the backend does not advertise grants (local jail lists).
     std::vector<std::string> can;

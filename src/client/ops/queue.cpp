@@ -544,11 +544,15 @@ void Queue::emit_progress_unlocked(const Job& job, bool force)
         }
         auto& gate = m_progress_gate[job.id];
         const auto now = std::chrono::steady_clock::now();
+        // ~8–10 Hz: still update when only byte counts move (unknown total → pct stays -1).
+        constexpr auto k_min_gap = std::chrono::milliseconds(100);
         if (pct == gate.last_pct
-            && now - gate.last < std::chrono::milliseconds(150)) {
+            && job.progress.file_bytes == gate.last_bytes
+            && now - gate.last < k_min_gap) {
             return;
         }
         gate.last_pct = pct;
+        gate.last_bytes = job.progress.file_bytes;
         gate.last = now;
     } else {
         m_progress_gate.erase(job.id);
