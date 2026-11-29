@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -30,18 +31,127 @@ struct Bind {
     std::string acl;
 };
 
-/// Open file retained after nofollow open under the mount root. Stream from
-/// @p file; do not reopen the path.
+/// Open file retained after nofollow open under the mount root. Prefer
+/// @ref seek / @ref read so remote backends can stream without a NativeFile.
 struct OpenedRead {
     NativeFile file;
     Node node;
     std::uint64_t size = 0;
+
+    /// When set, @ref seek / @ref read use these instead of @c file.
+    std::function<bool(std::uint64_t offset)> on_seek;
+    std::function<std::size_t(void* buf, std::size_t n, Error& err)> on_read;
+
+    bool seek(std::uint64_t offset)
+    {
+        if (on_seek)
+            return on_seek(offset);
+        return static_cast<bool>(file) && file.seek(offset);
+    }
+
+    std::size_t read(void* buf, std::size_t n, Error& err)
+    {
+        if (on_read)
+            return on_read(buf, n, err);
+        if (!file) {
+            err = Error::make("EIO", "file is closed");
+            return 0;
+        }
+        return file.read(buf, n, err);
+    }
 };
 
 struct OpenReadResult {
     Error error;
     std::shared_ptr<OpenedRead> file;
 };
+
+/// Local filesystem path for a remote (or local) object. When @c ephemeral is
+/// set, the file is removed when the last shared_ptr is destroyed — use for
+/// cache staging. Local paths are never ephemeral.
+struct MaterializedFile {
+    std::filesystem::path path;
+    Node node;
+    std::uint64_t size = 0;
+    bool ephemeral = false;
+
+    MaterializedFile() = default;
+    MaterializedFile(const MaterializedFile&) = delete;
+    MaterializedFile& operator=(const MaterializedFile&) = delete;
+    MaterializedFile(MaterializedFile&& other) noexcept { *this = std::move(other); }
+    MaterializedFile& operator=(MaterializedFile&& other) noexcept
+    {
+        if (this == &other)
+            return *this;
+        reset();
+        path = std::move(other.path);
+        node = std::move(other.node);
+        size = other.size;
+        ephemeral = other.ephemeral;
+        other.ephemeral = false;
+        other.path.clear();
+        other.size = 0;
+        return *this;
+    }
+    ~MaterializedFile() { reset(); }
+
+    /// Keep the file on disk after this handle is destroyed.
+    void release() noexcept { ephemeral = false; }
+
+    void reset() noexcept
+    {
+        if (ephemeral && !path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+        path.clear();
+        ephemeral = false;
+        size = 0;
+        node = {};
+    }
+};
+
+struct MaterializeResult {
+    Error error;
+    std::shared_ptr<MaterializedFile> file;
+};
+
+/// Open a seekable @ref OpenedRead over a materialized path; keeps @p staged alive.
+[[nodiscard]] inline OpenReadResult opened_from_materialized(std::shared_ptr<MaterializedFile> staged)
+{
+    OpenReadResult out;
+    if (!staged || staged->path.empty()) {
+        out.error = Error::make("EINVAL", "no materialized file");
+        return out;
+    }
+    struct Hold final : OpenedRead {
+        std::shared_ptr<MaterializedFile> keep;
+    };
+    const auto parent = staged->path.parent_path().empty() ? std::filesystem::path(".")
+                                                          : staged->path.parent_path();
+#if defined(__cpp_char8_t)
+    const auto leaf_u8 = staged->path.filename().u8string();
+    const std::string leaf(reinterpret_cast<const char*>(leaf_u8.data()), leaf_u8.size());
+#else
+    const std::string leaf = staged->path.filename().string();
+#endif
+    Error nerr;
+    auto native = NativeFile::open_read(parent, leaf, nerr);
+    if (!native) {
+        out.error = nerr;
+        return out;
+    }
+    auto opened = std::make_shared<Hold>();
+    opened->keep = std::move(staged);
+    opened->file = std::move(native);
+    opened->size = opened->keep->size;
+    if (opened->size == 0)
+        opened->size = opened->file.size();
+    opened->node = opened->keep->node;
+    opened->node.size = opened->size;
+    out.file = std::move(opened);
+    return out;
+}
 
 class Store {
 public:
@@ -77,6 +187,12 @@ public:
                              const OperationContext& ctx = {}) const;
     NodeResult write(const Caller& caller, std::string_view mount, std::string_view subpath,
                      std::string_view bytes, const OperationContext& ctx = {}) const;
+    /// Stream a write of known @p size. @p feed pushes body chunks into accept;
+    /// return false to abort. Quota uses @p size (Content-Length).
+    using WriteFeed = std::function<bool(const std::function<bool(const char*, std::size_t)>&)>;
+    NodeResult write_stream(const Caller& caller, std::string_view mount, std::string_view subpath,
+                            std::uint64_t size, WriteFeed feed,
+                            const OperationContext& ctx = {}) const;
     /// Create an empty file if missing, or bump mtime on an existing file or
     /// directory. Never truncates existing file contents. Exclusive create.
     NodeResult touch(const Caller& caller, std::string_view mount, std::string_view subpath,

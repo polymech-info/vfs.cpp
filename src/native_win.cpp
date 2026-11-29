@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <winternl.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -643,8 +644,31 @@ Error NativeDir::bump_mtime(std::string_view name)
 Error NativeDir::replace_file(std::string_view name, std::string_view bytes,
                               const std::function<bool()>& still_ok)
 {
+    return replace_file_stream(
+        name,
+        [&](const std::function<bool(const char*, std::size_t)>& accept) {
+            constexpr std::size_t k_chunk = 1024u * 1024u;
+            std::size_t at = 0;
+            while (at < bytes.size()) {
+                const auto n = (std::min)(k_chunk, bytes.size() - at);
+                if (!accept(bytes.data() + at, n))
+                    return false;
+                at += n;
+            }
+            return true;
+        },
+        still_ok);
+}
+
+Error NativeDir::replace_file_stream(
+    std::string_view name,
+    const std::function<bool(const std::function<bool(const char*, std::size_t)>& accept)>& feed,
+    const std::function<bool()>& still_ok)
+{
     if (is_invalid(handle_))
         return Error::make("EIO", "directory is closed");
+    if (!feed)
+        return Error::make("EINVAL", "write feed is required");
     const auto leaf = std::filesystem::path(std::string(name)).wstring();
     if (bad_name_w(leaf))
         return Error::make("EACCES", "path traversal");
@@ -670,26 +694,38 @@ Error NativeDir::replace_file(std::string_view name, std::string_view bytes,
     if (!staged)
         return Error::make("EIO", "could not open a partial file");
 
-    Error err;
-    std::size_t at = 0;
-    while (at < bytes.size()) {
+    Error write_err;
+    bool aborted = false;
+    const bool fed = feed([&](const char* data, std::size_t n) -> bool {
         if (still_ok && !still_ok()) {
-            staged.close();
-            (void)unlink(std::filesystem::path(temp).string());
-            return Error::make("EGRANT", "Folder access was revoked");
+            write_err = Error::make("EGRANT", "Folder access was revoked");
+            aborted = true;
+            return false;
         }
-        const auto n = staged.write(bytes.data() + at, bytes.size() - at, err);
-        if (err) {
-            staged.close();
-            (void)unlink(std::filesystem::path(temp).string());
-            return err;
+        if (n == 0)
+            return true;
+        std::size_t at = 0;
+        while (at < n) {
+            Error err;
+            const auto got = staged.write(data + at, n - at, err);
+            if (err) {
+                write_err = err;
+                aborted = true;
+                return false;
+            }
+            if (got == 0) {
+                write_err = Error::make("EIO", "write failed");
+                aborted = true;
+                return false;
+            }
+            at += got;
         }
-        if (n == 0) {
-            staged.close();
-            (void)unlink(std::filesystem::path(temp).string());
-            return Error::make("EIO", "write failed");
-        }
-        at += n;
+        return true;
+    });
+    if (!fed || aborted) {
+        staged.close();
+        (void)unlink(std::filesystem::path(temp).string());
+        return write_err ? write_err : Error::make("ECANCELED", "write aborted");
     }
 
     // Rename temp -> name with replace.

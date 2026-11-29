@@ -1434,17 +1434,33 @@ CopyResult copy_file(
             return out;
         }
         if (pm::node::is_device_mount(dest.mount)) {
-            std::ifstream in(media::path::path_from_utf8(std::string(src)), std::ios::binary);
-            if (!in) {
+            const fs::path local = media::path::path_from_utf8(std::string(src));
+            std::error_code ec;
+            const auto size = fs::file_size(local, ec);
+            if (ec) {
                 out.err = "Could not open the local file.";
                 out.issue = Issue::Failed;
                 return out;
             }
-            std::string bytes((std::istreambuf_iterator<char>(in)), {});
-            ensure_panel_backends();
-            take_vfs_op(out, default_runtime().open_write(dest_file, {}, bytes));
+            const auto put = pm::vfs::phone::write_file(
+                dest.mount, dest.path, local,
+                [&](std::uint64_t have, std::uint64_t total) {
+                    if (on_progress)
+                        on_progress(have, total);
+                },
+                cancel);
+            out.ok = put.ok;
+            out.err = put.err;
+            if (!put.ok) {
+                if (cancel && cancel()) {
+                    out.cancelled = true;
+                    out.err = "Cancelled";
+                } else {
+                    out.issue = Issue::Failed;
+                }
+            }
             if (out.ok)
-                out.bytes = bytes.size();
+                out.bytes = size;
             return out;
         }
         std::string base;

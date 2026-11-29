@@ -177,6 +177,17 @@ OpenReadResult Runtime::open_read(std::string_view uri, const OperationContext& 
     return backend->open_read(loc, ctx);
 }
 
+MaterializeResult Runtime::materialize(std::string_view uri, const OperationContext& ctx)
+{
+    if (shutdown_)
+        return shutdown_result<MaterializeResult>();
+    const auto loc = location_from_uri(uri);
+    auto* backend = backends_.resolve(loc);
+    if (!backend)
+        return no_backend_result<MaterializeResult>();
+    return backend->materialize(loc, ctx);
+}
+
 OpResult Runtime::mkdir(std::string_view uri, const OperationContext& ctx)
 {
     if (shutdown_)

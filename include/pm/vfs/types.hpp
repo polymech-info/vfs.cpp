@@ -131,6 +131,8 @@ struct Range {
 struct OperationContext {
     std::function<bool()> still_granted;
     std::function<bool()> cancelled;
+    /// Optional byte progress for materialize / long transfers.
+    std::function<void(std::uint64_t done, std::uint64_t total)> on_progress;
 
     enum class Stop : std::uint8_t { None, Cancelled, Revoked };
 

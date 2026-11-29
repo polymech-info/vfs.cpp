@@ -82,6 +82,12 @@ public:
     /// @p still_ok is polled during the write; empty means no live check.
     Error replace_file(std::string_view name, std::string_view bytes,
                        const std::function<bool()>& still_ok);
+    /// Same as @ref replace_file, but @p feed pushes chunks into @p accept.
+    /// Return false from @p feed or @p accept to abort (temp is removed).
+    Error replace_file_stream(
+        std::string_view name,
+        const std::function<bool(const std::function<bool(const char*, std::size_t)>& accept)>& feed,
+        const std::function<bool()>& still_ok);
     /// Same-volume rename of a child into @p dest (may be *this).
     Error rename_into(std::string_view from_name, NativeDir& dest, std::string_view to_name);
 

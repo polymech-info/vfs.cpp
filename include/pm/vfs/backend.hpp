@@ -54,6 +54,16 @@ public:
     [[nodiscard]] virtual NodeResult stat(const Location&, const OperationContext& = {}) = 0;
     [[nodiscard]] virtual OpenReadResult open_read(const Location&,
                                                    const OperationContext& = {}) = 0;
+    /// Stage a local filesystem path for callers that cannot stream (external
+    /// viewers, codecs that need a path). Default is unsupported — backends
+    /// that can only stream must not fake this via repeated Range GETs.
+    [[nodiscard]] virtual MaterializeResult materialize(const Location&,
+                                                        const OperationContext& = {})
+    {
+        MaterializeResult r;
+        r.error = Error::make("ENOSYS", "materialize is not supported");
+        return r;
+    }
     [[nodiscard]] virtual OpResult open_write(const Location&, const WriteOptions&,
                                               std::string_view /*bytes*/,
                                               const OperationContext& = {})

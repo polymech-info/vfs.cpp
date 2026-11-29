@@ -12,16 +12,23 @@
 
 namespace {
 
-struct TempSshRead final : pm::vfs::OpenedRead {
-    std::filesystem::path staging;
-
-    ~TempSshRead()
-    {
-        file.close();
-        std::error_code ec;
-        std::filesystem::remove(staging, ec);
+[[nodiscard]] std::filesystem::path make_staging(pm::vfs::Error& err)
+{
+    try {
+        const auto staging = pm::vfs::make_cache_temp(std::filesystem::temp_directory_path());
+        if (staging.empty()) {
+            err = pm::vfs::Error::make("EIO", "could not create a staging path");
+            return {};
+        }
+        return staging;
+    } catch (const std::exception& ex) {
+        err = pm::vfs::Error::make("EIO", ex.what());
+        return {};
+    } catch (...) {
+        err = pm::vfs::Error::make("EIO", "could not create a staging path");
+        return {};
     }
-};
+}
 
 class SshBackend final : public pm::vfs::Backend {
 public:
@@ -89,10 +96,10 @@ public:
             pm::vfs::ssh::Client::instance().stat(address));
     }
 
-    [[nodiscard]] pm::vfs::OpenReadResult open_read(const pm::vfs::Location& loc,
-                                                    const pm::vfs::OperationContext& ctx) override
+    [[nodiscard]] pm::vfs::MaterializeResult materialize(const pm::vfs::Location& loc,
+                                                         const pm::vfs::OperationContext& ctx) override
     {
-        pm::vfs::OpenReadResult out;
+        pm::vfs::MaterializeResult out;
         pm::vfs::ssh::Address address;
         if (!pm::vfs::ssh::parse(loc.uri, address)) {
             out.error = pm::vfs::Error::make("EINVAL", "Invalid ssh:// location.");
@@ -109,11 +116,17 @@ public:
             return out;
         }
         if (st.is_dir) {
-            out.error = pm::vfs::Error::make("EISDIR", "cannot open an SSH directory for read");
+            out.error = pm::vfs::Error::make("EISDIR", "cannot materialize an SSH directory");
             return out;
         }
 
-        const auto staging = pm::vfs::make_cache_temp(std::filesystem::temp_directory_path());
+        pm::vfs::Error stage_err;
+        const auto staging = make_staging(stage_err);
+        if (staging.empty() || stage_err) {
+            out.error = stage_err ? stage_err
+                                  : pm::vfs::Error::make("EIO", "could not create a staging path");
+            return out;
+        }
         pm::vfs::ssh::Client::CancelCheck cancel;
         if (ctx.cancelled)
             cancel = ctx.cancelled;
@@ -127,27 +140,28 @@ public:
             return out;
         }
 
-        pm::vfs::Error nerr;
-        const auto parent = staging.parent_path();
-        const auto leaf = staging.filename().string();
-        auto native = pm::vfs::NativeFile::open_read(parent, leaf, nerr);
-        if (!native) {
-            std::error_code ec;
-            std::filesystem::remove(staging, ec);
-            out.error = nerr;
+        auto staged = std::make_shared<pm::vfs::MaterializedFile>();
+        staged->path = staging;
+        staged->ephemeral = true;
+        staged->size = st.size;
+        staged->node.type = "file";
+        if (!address.segments.empty())
+            staged->node.name = address.segments.back();
+        staged->node.size = st.size;
+        out.file = std::move(staged);
+        return out;
+    }
+
+    [[nodiscard]] pm::vfs::OpenReadResult open_read(const pm::vfs::Location& loc,
+                                                    const pm::vfs::OperationContext& ctx) override
+    {
+        auto staged = materialize(loc, ctx);
+        if (staged.error || !staged.file) {
+            pm::vfs::OpenReadResult out;
+            out.error = staged.error;
             return out;
         }
-
-        auto opened = std::make_shared<TempSshRead>();
-        opened->staging = staging;
-        opened->file = std::move(native);
-        opened->size = st.size;
-        opened->node.type = "file";
-        if (!address.segments.empty())
-            opened->node.name = address.segments.back();
-        opened->node.size = st.size;
-        out.file = std::move(opened);
-        return out;
+        return pm::vfs::opened_from_materialized(std::move(staged.file));
     }
 
     [[nodiscard]] pm::vfs::OpResult open_write(const pm::vfs::Location& loc,

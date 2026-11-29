@@ -1341,8 +1341,7 @@ ReadResult Store::read(const Caller& caller, std::string_view mount, std::string
         return result;
     }
     const auto want = static_cast<std::size_t>(want64);
-    auto& native = opened.file->file;
-    if (!native.seek(start)) {
+    if (!opened.file->seek(start)) {
         result.error = Error::make("EIO", "seek failed");
         result.status = 500;
         return result;
@@ -1351,7 +1350,7 @@ ReadResult Store::read(const Caller& caller, std::string_view mount, std::string
     Error read_err;
     std::size_t got = 0;
     while (got < want) {
-        const auto n = native.read(result.body.data() + got, want - got, read_err);
+        const auto n = opened.file->read(result.body.data() + got, want - got, read_err);
         if (read_err) {
             result.error = std::move(read_err);
             result.status = 500;
@@ -1423,9 +1422,32 @@ OpenReadResult Store::open_read(const Caller& caller, std::string_view mount, st
 NodeResult Store::write(const Caller& caller, std::string_view mount, std::string_view subpath,
                         std::string_view bytes, const OperationContext& ctx) const
 {
+    return write_stream(
+        caller, mount, subpath, bytes.size(),
+        [&](const std::function<bool(const char*, std::size_t)>& accept) {
+            constexpr std::size_t k_chunk = 1024u * 1024u;
+            std::size_t at = 0;
+            while (at < bytes.size()) {
+                const auto n = (std::min)(k_chunk, bytes.size() - at);
+                if (!accept(bytes.data() + at, n))
+                    return false;
+                at += n;
+            }
+            return true;
+        },
+        ctx);
+}
+
+NodeResult Store::write_stream(const Caller& caller, std::string_view mount, std::string_view subpath,
+                               std::uint64_t size, WriteFeed feed, const OperationContext& ctx) const
+{
     NodeResult result;
     if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
         result.error = stop_error(stop);
+        return result;
+    }
+    if (!feed) {
+        result.error = Error::make("EINVAL", "write feed is required");
         return result;
     }
     Error err;
@@ -1468,14 +1490,31 @@ NodeResult Store::write(const Caller& caller, std::string_view mount, std::strin
             replacing = existing.size();
     }
     QuotaHold hold;
-    if (const auto qerr = check_quota(caller, resolved, bytes.size(), replacing, &hold)) {
+    if (const auto qerr = check_quota(caller, resolved, size, replacing, &hold)) {
         result.error = qerr;
         return result;
     }
     auto still = [&]() {
         return ctx.stop_reason() == OperationContext::Stop::None;
     };
-    if (const auto werr = parent.replace_file(leaf, bytes, still)) {
+    std::uint64_t got = 0;
+    if (const auto werr = parent.replace_file_stream(
+            leaf,
+            [&](const std::function<bool(const char*, std::size_t)>& accept) {
+                if (!feed([&](const char* data, std::size_t n) {
+                        if (got + static_cast<std::uint64_t>(n) > size)
+                            return false;
+                        if (!accept(data, n))
+                            return false;
+                        got += n;
+                        return true;
+                    })) {
+                    return false;
+                }
+                // Refuse rename when the body was truncated.
+                return got == size;
+            },
+            still)) {
         result.error = werr;
         return result;
     }
@@ -1490,10 +1529,10 @@ NodeResult Store::write(const Caller& caller, std::string_view mount, std::strin
         result.node.parent = parent_of(resolved.virtual_rel);
         result.node.type = "file";
         result.node.mime = mime_for(result.node.name, false);
-        result.node.size = bytes.size();
+        result.node.size = size;
         note_listing_changed(resolved.mount.root / resolved.rel);
     }
-    result.node.size = bytes.size();
+    result.node.size = size;
     return result;
 }
 

@@ -218,6 +218,40 @@ public:
         return out;
     }
 
+    [[nodiscard]] pm::vfs::MaterializeResult materialize(const pm::vfs::Location& loc,
+                                                         const pm::vfs::OperationContext&) override
+    {
+        pm::vfs::MaterializeResult out;
+        fs::path path;
+        try {
+            path = path_from_utf8(location_path(loc));
+        } catch (...) {
+            out.error = pm::vfs::Error::make("EINVAL", "Invalid path encoding.");
+            return out;
+        }
+        std::error_code ec;
+        if (!fs::exists(path, ec) || ec) {
+            out.error = pm::vfs::Error::make("ENOENT", "path does not exist");
+            return out;
+        }
+        if (fs::is_directory(path, ec)) {
+            out.error = pm::vfs::Error::make("EISDIR", "cannot materialize a directory");
+            return out;
+        }
+        auto staged = std::make_shared<pm::vfs::MaterializedFile>();
+        staged->path = path;
+        staged->ephemeral = false;
+        staged->size = fs::file_size(path, ec);
+        if (ec)
+            staged->size = 0;
+        staged->node.type = "file";
+        staged->node.name = path_to_utf8(path.filename());
+        staged->node.path = path_to_utf8(path);
+        staged->node.size = staged->size;
+        out.file = std::move(staged);
+        return out;
+    }
+
     [[nodiscard]] pm::vfs::OpenReadResult open_read(const pm::vfs::Location& loc,
                                                     const pm::vfs::OperationContext&) override
     {

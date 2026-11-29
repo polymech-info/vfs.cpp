@@ -28,6 +28,8 @@ public:
     [[nodiscard]] ListResult list(std::string_view uri, const OperationContext& ctx = {});
     [[nodiscard]] NodeResult stat(std::string_view uri, const OperationContext& ctx = {});
     [[nodiscard]] OpenReadResult open_read(std::string_view uri, const OperationContext& ctx = {});
+    [[nodiscard]] MaterializeResult materialize(std::string_view uri,
+                                                const OperationContext& ctx = {});
     [[nodiscard]] OpResult mkdir(std::string_view uri, const OperationContext& ctx = {});
     [[nodiscard]] OpResult touch(std::string_view uri, const OperationContext& ctx = {});
     [[nodiscard]] OpResult remove(std::string_view uri, bool recursive,
