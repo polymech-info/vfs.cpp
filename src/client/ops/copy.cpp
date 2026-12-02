@@ -20,6 +20,7 @@
 #include <pm/vfs/register_builtins.hpp>
 #include <pm/vfs/runtime.hpp>
 #include <pm/vfs/uri.hpp>
+#include "string/string_utils.hpp"
 
 #include <cctype>
 #include <mutex>
@@ -32,7 +33,6 @@
 #include <vector>
 #if defined(_WIN32)
 #include <windows.h>
-#include "string/string_utils.hpp"
 #endif
 
 namespace pm::vfs::ops {
