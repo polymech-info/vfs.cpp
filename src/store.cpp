@@ -33,10 +33,23 @@
 #include <unistd.h>
 #endif
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 namespace pm::vfs {
 namespace {
 
 namespace fs = std::filesystem;
+
+void note_list(const char* line)
+{
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "pm-vfs", "%s", line);
+#else
+    (void)line;
+#endif
+}
 
 const char* kDefaultExcludes[] = {
     "vfs-settings.json", ".git", ".svn", ".hg", "node_modules", ".npm", ".yarn",
@@ -1117,12 +1130,19 @@ ListResult Store::list(const Caller& caller, std::string_view mount, std::string
             cache.building.erase(cache_key);
             cache.cv.notify_all();
             result.error = enum_err;
+            note_list(("list walk fail " + enum_err.code + " " + enum_err.message).c_str());
             return result;
         }
         built->entries.reserve(native_rows.size());
+        std::size_t excluded = 0;
+        std::size_t walk_dirs = 0;
+        std::size_t walk_files = 0;
+        std::size_t walk_untyped = 0;
         for (auto& ne : native_rows) {
-            if (is_excluded_name(ne.name))
+            if (is_excluded_name(ne.name)) {
+                ++excluded;
                 continue;
+            }
             if (!glob.empty() && !match_glob(glob, ne.name))
                 continue;
             ListSnapEntry row;
@@ -1143,7 +1163,24 @@ ListResult Store::list(const Caller& caller, std::string_view mount, std::string
                     row.type_known = true;
                 }
             }
+            if (!row.type_known)
+                ++walk_untyped;
+            else if (row.is_dir)
+                ++walk_dirs;
+            else
+                ++walk_files;
             built->entries.push_back(std::move(row));
+        }
+        {
+            std::string rel(resolved.virtual_rel);
+            if (rel.size() > 160)
+                rel.resize(160);
+            char line[384];
+            std::snprintf(line, sizeof(line),
+                          "list walk mount=%.*s rel=%s native=%zu kept=%zu excluded=%zu dirs=%zu files=%zu untyped=%zu",
+                          static_cast<int>(mount.size()), mount.data(), rel.c_str(), native_rows.size(),
+                          built->entries.size(), excluded, walk_dirs, walk_files, walk_untyped);
+            note_list(line);
         }
         if (!resolved.is_bind) {
             std::set<std::string> names;
@@ -1244,6 +1281,25 @@ ListResult Store::list(const Caller& caller, std::string_view mount, std::string
         n.mtime = L.mtime_ms;
         n.metadata_valid |= META_SIZE | META_MTIME;
         result.entries.push_back(std::move(n));
+    }
+    {
+        std::size_t dirs = 0;
+        std::size_t files = 0;
+        for (const auto& node : result.entries) {
+            if (node.type == "dir")
+                ++dirs;
+            else
+                ++files;
+        }
+        std::string rel(resolved.virtual_rel);
+        if (rel.size() > 160)
+            rel.resize(160);
+        char line[384];
+        std::snprintf(line, sizeof(line),
+                      "list page mount=%.*s rel=%s total=%zu page=%zu dirs=%zu files=%zu more=%d",
+                      static_cast<int>(mount.size()), mount.data(), rel.c_str(), result.total,
+                      result.entries.size(), dirs, files, result.next.empty() ? 0 : 1);
+        note_list(line);
     }
     return result;
 }
