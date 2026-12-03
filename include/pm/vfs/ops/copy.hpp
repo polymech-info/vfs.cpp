@@ -15,6 +15,9 @@ struct DestInfo {
     bool ok = false;
     bool exists = false;
     bool is_dir = false;
+    bool is_link = false;
+    /// False means the backend did not report a size. Zero is a real empty file.
+    bool size_known = false;
     std::uint64_t size = 0;
     std::int64_t mtime = 0;
     std::string err;
@@ -33,6 +36,8 @@ struct CopyNode {
     std::string src;
     std::string dest;
     bool is_dir = false;
+    /// A directory the filter did not select. A move leaves it in place.
+    bool remove_after = true;
     std::uint64_t size = 0;
 };
 
@@ -114,8 +119,10 @@ struct FilterChoice {
     const CollectHooks& hooks = {});
 /// How an existing destination file should be written.
 enum class CopyWriteMode {
-    /// Truncate / replace via `.part` then promote (default).
+    /// Write an exclusive temp, then replace the destination (default).
     Replace,
+    /// The destination must not exist at commit. A file that appears is left alone.
+    Create,
     /// Append the whole source after the existing dest bytes (MC Append).
     Append,
     /// Seek source to dest.size and continue writing (MC Reget).
@@ -127,10 +134,26 @@ enum class CopyWriteMode {
     std::string_view dest_file,
     ByteProgress on_progress = {},
     CancelCheck cancel = {},
-    CopyWriteMode write_mode = CopyWriteMode::Replace);
-/// Delete one file or an empty folder. Missing path is ok.
-[[nodiscard]] CopyResult remove_uri(std::string_view uri);
+    CopyWriteMode write_mode = CopyWriteMode::Replace,
+    bool verify = false);
+/// Delete one file. A directory is removed only when `recursive` is set.
+/// Missing path is ok. The caller decides recursion; a directory stat does not.
+[[nodiscard]] CopyResult remove_uri(std::string_view uri, bool recursive = false);
 /// Same-volume local rename. Other pairs leave `ok` false without failing the job.
 [[nodiscard]] CopyResult rename_uri(std::string_view src, std::string_view dest);
+
+struct SourceIdentity {
+    bool ok = false;
+    bool size_known = false;
+    std::uint64_t size = 0;
+    bool mtime_known = false;
+    std::int64_t mtime = 0;
+    std::uint64_t volume = 0;
+    std::uint64_t index = 0;
+    bool have_index = false;
+};
+
+[[nodiscard]] SourceIdentity source_identity(std::string_view uri);
+[[nodiscard]] bool same_source(const SourceIdentity& before, const SourceIdentity& after);
 
 } // namespace pm::vfs::ops

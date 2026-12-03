@@ -226,6 +226,29 @@ bool parse_conflict_strategy(
     return false;
 }
 
+bool parse_filter_rule(std::string_view text, FilterSpec::Rule& out, std::string& err)
+{
+    err.clear();
+    const auto colon = text.find(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= text.size()) {
+        err = "a rule is include:GLOB or exclude:GLOB";
+        return false;
+    }
+    const auto kind = text.substr(0, colon);
+    const auto pattern = text.substr(colon + 1);
+    if (kind == "include" || kind == "+")
+        out.include = true;
+    else if (kind == "exclude" || kind == "-")
+        out.include = false;
+    else {
+        err = "a rule starts with include: or exclude:";
+        return false;
+    }
+    out.enabled = true;
+    out.pattern = std::string(pattern);
+    return true;
+}
+
 std::string normalize_copy_uri(std::string_view spec, std::string& err)
 {
     err.clear();
@@ -243,10 +266,7 @@ std::string normalize_copy_uri(std::string_view spec, std::string& err)
         err = ec.message();
         return {};
     }
-    fs::path canon = fs::weakly_canonical(p, ec);
-    if (ec)
-        canon = p;
-    return media::path::path_to_utf8(canon);
+    return media::path::path_to_utf8(p.lexically_normal());
 }
 
 std::vector<std::string> expand_sources(
@@ -389,6 +409,10 @@ bool apply_transfer_variables(TransferRequest& req, std::string& err)
         if (!resolve_one(pat))
             return false;
     }
+    for (auto& rule : req.filter.rules) {
+        if (!resolve_one(rule.pattern))
+            return false;
+    }
     return true;
 }
 
@@ -461,6 +485,14 @@ TransferReport plan_transfer(TransferRequest req)
 
 TransferReport run_transfer(TransferRequest req)
 {
+    std::string var_err;
+    if (!apply_transfer_variables(req, var_err)) {
+        TransferReport report;
+        report.op = req.op;
+        report.err = var_err.empty() ? "variable resolve failed" : var_err;
+        stamp_end(report);
+        return report;
+    }
     TransferReport report = plan_transfer(req);
     report.dry_run = false;
     if (!report.ok)
@@ -471,6 +503,10 @@ TransferReport run_transfer(TransferRequest req)
     options.mode = req.mode;
     options.strategy = req.strategy;
     options.filter = req.filter;
+    options.policy = req.policy;
+    options.into_dest = req.into_dest;
+    options.persist = req.persist;
+    options.sync_task = req.sync_task;
     options.user = req.user;
     report.batch = Queue::instance().enqueue(
         report.sources, report.dest, options);

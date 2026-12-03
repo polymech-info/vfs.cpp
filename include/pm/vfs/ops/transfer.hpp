@@ -19,6 +19,16 @@ struct TransferRequest {
     ConflictMode mode = ConflictMode::Auto;
     ConflictStrategy strategy = ConflictStrategy::Error;
     FilterSpec filter;
+    /// `skip_errors` continues after a file that cannot be read or written.
+    TransferPolicy policy;
+    /// Directory sources copy their children into dest.
+    bool into_dest = false;
+    /// False keeps the task in memory. True writes config_dir/vfs/sync or vfs/op.
+    bool persist = true;
+    /// True selects config_dir/vfs/sync. A copy or move uses vfs/op.
+    bool sync_task = false;
+    /// Print scanning and per-file progress on stderr while the queue runs.
+    bool progress = false;
     media::commands::VariableContext context;
     media::commands::VariableMap extra;
     std::string user;
@@ -40,6 +50,13 @@ struct TransferReport {
 [[nodiscard]] bool parse_conflict_strategy(
     std::string_view text,
     ConflictStrategy& out,
+    std::string& err);
+
+/// `include:GLOB` or `exclude:GLOB`. A later rule wins over an earlier one
+/// and over a project ignore. It does not override `--include` / `--exclude`.
+[[nodiscard]] bool parse_filter_rule(
+    std::string_view text,
+    FilterSpec::Rule& out,
     std::string& err);
 
 [[nodiscard]] std::string normalize_copy_uri(std::string_view spec, std::string& err);

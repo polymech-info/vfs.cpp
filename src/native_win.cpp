@@ -170,13 +170,17 @@ Error map_status(NTSTATUS st)
     return Error::make("EIO", "open failed");
 }
 
-HANDLE open_root_dir(const std::filesystem::path& root, Error& err)
+HANDLE open_root_dir(const std::filesystem::path& root, bool mutate, Error& err)
 {
     const std::wstring w = path_w(root);
+    DWORD access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
+    // Delete is refused on a user-profile directory even when listing and
+    // reading files there is allowed. A read must not ask for it.
+    if (mutate)
+        access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | DELETE;
     const HANDLE h = CreateFileW(
         w.c_str(),
-        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
-            | FILE_DELETE_CHILD | DELETE | SYNCHRONIZE,
+        access,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
@@ -184,9 +188,14 @@ HANDLE open_root_dir(const std::filesystem::path& root, Error& err)
         nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
-        err = Error::make(e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? "ENOENT" : "EIO",
-                          e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? "Not found"
-                                                                                : "mount root is invalid");
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+            err = Error::make("ENOENT", "Not found");
+        else if (e == ERROR_ACCESS_DENIED)
+            err = Error::make("EACCES", "cannot open the shared folder");
+        else if (e == ERROR_SHARING_VIOLATION)
+            err = Error::make("EBUSY", "the shared folder is in use");
+        else
+            err = Error::make("EIO", "mount root is invalid");
         return INVALID_HANDLE_VALUE;
     }
     if (!handle_is_directory(h)) {
@@ -203,6 +212,8 @@ struct OpenOpts {
     bool exclusive = false;
     bool write = false;
     bool delete_access = false;
+    /// Create and delete rights. A read walks without them.
+    bool mutate = false;
     /// Open the reparse point itself (for unlink). Default rejects links.
     bool allow_reparse = false;
 };
@@ -223,8 +234,11 @@ HANDLE open_relative(HANDLE parent, const std::wstring& name, OpenOpts opts, Err
     options |= opts.directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
 
     ACCESS_MASK access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    if (opts.directory)
-        access |= FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | DELETE;
+    if (opts.directory) {
+        access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+        if (opts.mutate || opts.write || opts.delete_access)
+            access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | DELETE;
+    }
     if (opts.write)
         // DELETE is required for NtSetInformationFile FileRenameInformation.
         access |= FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE;
@@ -321,7 +335,7 @@ NativeFile NativeFile::open_read(const std::filesystem::path& root, std::string_
 {
     NativeFile out;
     err = Error::ok();
-    NativeDir parent = NativeDir::open_parent(root, rel, false, err);
+    NativeDir parent = NativeDir::open_parent(root, rel, false, err, false);
     if (err || !parent)
         return out;
     return parent.open_file_read(NativeDir::leaf_name(rel), err);
@@ -420,7 +434,7 @@ NativeDir NativeDir::open_root(const std::filesystem::path& root, Error& err)
 {
     NativeDir out;
     err = Error::ok();
-    out.handle_ = open_root_dir(root, err);
+    out.handle_ = open_root_dir(root, true, err);
     return out;
 }
 
@@ -433,7 +447,7 @@ std::string NativeDir::leaf_name(std::string_view rel)
 }
 
 NativeDir NativeDir::open_parent(const std::filesystem::path& root, std::string_view rel,
-                                 bool create_parents, Error& err)
+                                 bool create_parents, Error& err, bool mutate)
 {
     NativeDir out;
     err = Error::ok();
@@ -448,12 +462,13 @@ NativeDir NativeDir::open_parent(const std::filesystem::path& root, std::string_
             return out;
         }
     }
-    HANDLE cur = open_root_dir(root, err);
+    HANDLE cur = open_root_dir(root, mutate, err);
     if (cur == INVALID_HANDLE_VALUE)
         return out;
     for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
         OpenOpts opts;
         opts.directory = true;
+        opts.mutate = mutate;
         HANDLE next = open_relative(cur, parts[i], opts, err);
         if (next == INVALID_HANDLE_VALUE && err.code == "ENOENT" && create_parents) {
             err = Error::ok();
@@ -489,6 +504,7 @@ Error NativeDir::mkdir(std::string_view name)
     opts.directory = true;
     opts.create = true;
     opts.exclusive = true;
+    opts.mutate = true;
     HANDLE child = open_relative(static_cast<HANDLE>(handle_), w, opts, err);
     if (child != INVALID_HANDLE_VALUE) {
         CloseHandle(child);

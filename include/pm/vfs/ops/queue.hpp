@@ -44,11 +44,12 @@ public:
     void set_listener(Listener listener);
 
 private:
-    Queue() = default;
+    Queue();
     ~Queue();
     Queue(const Queue&) = delete;
     Queue& operator=(const Queue&) = delete;
 
+    void load_saved();
     void emit_unlocked(const Job& job);
     void emit_progress_unlocked(const Job& job, bool force);
     void ensure_worker();
@@ -87,14 +88,18 @@ private:
         std::uint64_t last_bytes = (std::numeric_limits<std::uint64_t>::max)();
     };
 
-    mutable std::mutex m_mu;
-    std::condition_variable m_cv;
+    /// Recursive so a listener can call back into the queue. emit releases it
+    /// before the callback and takes it again before returning.
+    mutable std::recursive_mutex m_mu;
+    std::condition_variable_any m_cv;
     std::unordered_map<std::uint64_t, Job> m_jobs;
     std::deque<std::uint64_t> m_pending;
     std::uint64_t m_next = 0x5600000000000001ull;
     Listener m_listener;
     std::thread m_worker;
     bool m_stop = false;
+    /// Set before shutdown writes paused copies. Later journal updates are ignored.
+    bool m_shutdown = false;
     bool m_worker_started = false;
     /// Per-job conflict wait (parallel workers may pause independently).
     std::unordered_map<std::uint64_t, DecisionWait> m_decision_waits;

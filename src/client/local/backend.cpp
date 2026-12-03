@@ -10,10 +10,26 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace {
 
 namespace fs = std::filesystem;
+
+[[nodiscard]] bool is_link_path(const fs::path& path)
+{
+    std::error_code ec;
+    if (fs::is_symlink(path, ec))
+        return true;
+#if defined(_WIN32)
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        return true;
+#endif
+    return false;
+}
 
 [[nodiscard]] std::string path_to_utf8(const fs::path& path)
 {
@@ -158,11 +174,16 @@ public:
             node.path = path_to_utf8(entry.path());
             if (node.name.empty())
                 node.name = "<invalid>";
-            node.type = entry.is_directory(entry_ec) ? "dir" : "file";
+            if (is_link_path(entry.path()))
+                node.type = "link";
+            else
+                node.type = entry.is_directory(entry_ec) ? "dir" : "file";
             if (node.type == "file") {
                 node.size = entry.file_size(entry_ec);
                 if (entry_ec)
                     node.size = 0;
+                else
+                    node.metadata_valid |= pm::vfs::META_SIZE;
             }
             node.mtime = mtime_seconds(entry.path(), entry_ec);
             out.entries.push_back(std::move(node));
@@ -208,11 +229,16 @@ public:
         }
         out.node.path = path_to_utf8(path);
         out.node.name = path_to_utf8(path.filename());
-        out.node.type = fs::is_directory(path, ec) ? "dir" : "file";
+        if (is_link_path(path))
+            out.node.type = "link";
+        else
+            out.node.type = fs::is_directory(path, ec) ? "dir" : "file";
         if (out.node.type == "file") {
             out.node.size = fs::file_size(path, ec);
             if (ec)
                 out.node.size = 0;
+            else
+                out.node.metadata_valid |= pm::vfs::META_SIZE;
         }
         out.node.mtime = mtime_seconds(path, ec);
         return out;

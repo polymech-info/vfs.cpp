@@ -216,7 +216,7 @@ std::string NativeDir::leaf_name(std::string_view rel)
 }
 
 NativeDir NativeDir::open_parent(const std::filesystem::path& root, std::string_view rel,
-                                 bool create_parents, Error& err)
+                                 bool create_parents, Error& err, bool /*mutate*/)
 {
     NativeDir out;
     err = Error::ok();

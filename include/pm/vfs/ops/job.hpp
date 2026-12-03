@@ -171,6 +171,8 @@ struct Progress {
 struct TransferPolicy {
     bool wait_for_others = false;
     bool skip_errors = false;
+    /// Read both files and compare every byte. Off keeps the size check.
+    bool verify_dest = false;
     bool limit_speed = false;
     int speed_mb_s = 1;
     bool preserve_attributes = false;
@@ -188,6 +190,13 @@ struct EnqueueOptions {
     /// Delete only: true = permanent unlink (default, CLI / script-safe).
     /// false = Windows Recycle Bin for local paths (file-panel dialog default).
     bool permanent = true;
+    /// A directory source's children land in dest. A file source still uses its name.
+    bool into_dest = false;
+    /// Write the task under config_dir/vfs so a later launch can resume it.
+    /// False keeps the task in this process only.
+    bool persist = true;
+    /// True stores the task in vfs/sync. False stores it in vfs/op.
+    bool sync_task = false;
 };
 
 struct Job {
@@ -203,6 +212,15 @@ struct Job {
     std::string user;
     /// See EnqueueOptions::permanent.
     bool permanent = true;
+    /// See EnqueueOptions::into_dest.
+    bool into_dest = false;
+    /// See EnqueueOptions::persist.
+    bool persist = true;
+    /// See EnqueueOptions::sync_task.
+    bool sync_task = false;
+    /// Sources whose copy, and move deletion, already finished. A resumed
+    /// task skips these and continues with the rest.
+    std::vector<std::string> done_src;
     /// Skip-all bits, one per `Issue` (Busy vs AccessDenied vs PathInvalid…).
     std::uint32_t skip_issue_mask = 0;
     bool pause_requested = false;

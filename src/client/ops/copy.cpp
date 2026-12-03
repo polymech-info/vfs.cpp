@@ -22,7 +22,11 @@
 #include <pm/vfs/uri.hpp>
 #include "string/string_utils.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <cstring>
 #include <mutex>
 #include <chrono>
 #include <filesystem>
@@ -30,7 +34,13 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #if defined(_WIN32)
 #include <windows.h>
 #endif
@@ -54,8 +64,6 @@ const MtpAdapter* mtp_adapter() noexcept
 namespace {
 
 namespace fs = std::filesystem;
-
-constexpr std::uint64_t k_ram_copy_max = 512ull * 1024 * 1024;
 
 Issue from_ec(const std::error_code& ec)
 {
@@ -210,10 +218,22 @@ DestInfo dest_info_from_node(const NodeResult& st)
         return out;
     }
     out.ok = true;
-    const bool typed = st.node.type == "dir" || st.node.type == "file";
-    out.exists = typed;
+    if (st.node.type == "link") {
+        out.exists = true;
+        out.is_link = true;
+        out.size = st.node.size;
+        out.size_known = (st.node.metadata_valid & pm::vfs::META_SIZE) != 0;
+        out.mtime = st.node.mtime;
+        return out;
+    }
+    if (st.node.type.empty()) {
+        out.exists = false;
+        return out;
+    }
+    out.exists = true;
     out.is_dir = st.node.type == "dir";
     out.size = st.node.size;
+    out.size_known = (st.node.metadata_valid & pm::vfs::META_SIZE) != 0;
     out.mtime = st.node.mtime;
     return out;
 }
@@ -407,6 +427,7 @@ DestInfo vfs_stat(std::string_view uri)
     out.exists = st.exists;
     out.is_dir = st.is_dir;
     out.size = st.size;
+    out.size_known = st.ok && st.exists && !st.is_dir;
     out.mtime = st.mtime;
     out.err = st.err;
     if (!st.ok && st.http)
@@ -521,7 +542,8 @@ void collect_into(
     const FilterSpec& filter,
     int depth,
     const CollectHooks& hooks,
-    bool& cancelled)
+    bool& cancelled,
+    std::unordered_set<std::string>& seen)
 {
     auto fault = [&](Issue issue, std::string detail) {
         CollectFault row;
@@ -543,15 +565,11 @@ void collect_into(
         return;
     }
     if (depth > 64) {
-        for (;;) {
-            const CollectAction action = raise(
-                Issue::Failed, "Folder is nested too deep to copy.");
-            if (action == CollectAction::Retry)
-                continue;
-            if (action == CollectAction::Stop)
-                cancelled = true;
-            return;
-        }
+        const CollectAction action = raise(
+            Issue::Failed, "Folder is nested too deep to copy.");
+        if (action == CollectAction::Stop)
+            cancelled = true;
+        return;
     }
     DestInfo st;
     for (;;) {
@@ -571,6 +589,12 @@ void collect_into(
         const CollectAction action = raise(issue, detail);
         if (action == CollectAction::Retry)
             continue;
+        if (action == CollectAction::Stop)
+            cancelled = true;
+        return;
+    }
+    if (st.is_link) {
+        const CollectAction action = raise(Issue::PathInvalid, "A link is not followed.");
         if (action == CollectAction::Stop)
             cancelled = true;
         return;
@@ -598,6 +622,70 @@ void collect_into(
         node.size = st.size;
         out.push_back(std::move(node));
         return;
+    }
+    if (classify(src) == Kind::None) {
+        if (classify(dest) == Kind::None) {
+            const fs::path src_path = media::path::path_from_utf8(std::string(src));
+            const fs::path dest_path = media::path::path_from_utf8(dest);
+            auto resolved = [](const fs::path& path) {
+                std::error_code ec;
+                fs::path canon = fs::weakly_canonical(path, ec);
+                if (!ec)
+                    return canon;
+                fs::path abs = fs::absolute(path, ec);
+                if (ec)
+                    abs = path;
+                return abs.lexically_normal();
+            };
+            const std::string rel = resolved(dest_path).lexically_relative(resolved(src_path)).generic_string();
+            if (!rel.empty() && rel != ".." && rel.rfind("../", 0) != 0) {
+                const CollectAction action = raise(
+                    Issue::PathInvalid, "Cannot copy a folder into itself.");
+                if (action == CollectAction::Stop)
+                    cancelled = true;
+                return;
+            }
+        }
+        const fs::path src_path = media::path::path_from_utf8(std::string(src));
+#if defined(_WIN32)
+        BY_HANDLE_FILE_INFORMATION info{};
+        const HANDLE handle = CreateFileW(
+            src_path.c_str(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr);
+        if (handle != INVALID_HANDLE_VALUE) {
+            if (GetFileInformationByHandle(handle, &info)) {
+                const std::string id = std::to_string(info.dwVolumeSerialNumber) + ":"
+                    + std::to_string(info.nFileIndexHigh) + ":"
+                    + std::to_string(info.nFileIndexLow);
+                if (!seen.insert(id).second) {
+                    CloseHandle(handle);
+                    const CollectAction action = raise(
+                        Issue::PathInvalid, "This folder links back to a parent.");
+                    if (action == CollectAction::Stop)
+                        cancelled = true;
+                    return;
+                }
+            }
+            CloseHandle(handle);
+        }
+#else
+        struct stat st {};
+        if (::stat(src_path.c_str(), &st) == 0) {
+            const std::string id = std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino);
+            if (!seen.insert(id).second) {
+                const CollectAction action = raise(
+                    Issue::PathInvalid, "This folder links back to a parent.");
+                if (action == CollectAction::Stop)
+                    cancelled = true;
+                return;
+            }
+        }
+#endif
     }
     std::vector<ChildEntry> children;
     for (;;) {
@@ -627,48 +715,204 @@ void collect_into(
     dir.src = std::string(src);
     dir.dest = dest;
     dir.is_dir = true;
+    dir.remove_after = filter_choice(src, true, filter).take;
     out.push_back(std::move(dir));
     for (const auto& child : children) {
         if (cancelled)
             return;
         if (filter.skip_vcs && child.is_dir && is_vcs_dir(child.name))
             continue;
+        const std::string child_dest = join_dest(dest, child.name);
+        if (child_dest.empty()) {
+            const CollectAction action = raise(
+                Issue::PathInvalid, "The destination is empty.");
+            if (action == CollectAction::Stop) {
+                cancelled = true;
+                return;
+            }
+            continue;
+        }
         collect_into(
             child.uri,
-            join_dest(dest, child.name),
+            child_dest,
             out,
             faults,
             filter,
             depth + 1,
             hooks,
-            cancelled);
+            cancelled,
+            seen);
     }
 }
 
-fs::path local_part_path(const fs::path& dest)
-{
-    fs::path part = dest;
-    part += ".part";
-    return part;
-}
-
-bool promote_local_part(const fs::path& part, const fs::path& dest, std::string& err)
+void discard_owned_temp(const fs::path& part)
 {
     std::error_code ec;
-    fs::remove(dest, ec);
-    ec.clear();
-    fs::rename(part, dest, ec);
+    fs::remove(part, ec);
+}
+
+/// A name this operation created with CREATE_NEW / O_EXCL. Never a caller's `.part`.
+fs::path create_exclusive_temp(const fs::path& dest, std::string& err)
+{
+    std::error_code ec;
+    const fs::path dir = dest.parent_path().empty() ? fs::path(".") : dest.parent_path();
+    fs::create_directories(dir, ec);
     if (ec) {
         err = ec.message();
+        return {};
+    }
+    static std::atomic<std::uint64_t> seq{0};
+#if defined(_WIN32)
+    const auto pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<unsigned long>(::getpid());
+#endif
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const auto n = seq.fetch_add(1, std::memory_order_relaxed);
+        const fs::path part = dir / (".tanit-copy-" + std::to_string(pid) + "-" + std::to_string(n) + ".tmp");
+#if defined(_WIN32)
+        const HANDLE handle = CreateFileW(
+            part.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+            continue;
+        CloseHandle(handle);
+        return part;
+#else
+        const int fd = ::open(part.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd < 0)
+            continue;
+        ::close(fd);
+        return part;
+#endif
+    }
+    err = "Could not create a temporary file.";
+    return {};
+}
+
+struct CommitResult {
+    bool ok = false;
+    bool keep_temp = false;
+    Issue issue = Issue::None;
+    std::string err;
+};
+
+/// Install `part` as `dest`. The previous destination stays until `ok` is set.
+CommitResult commit_local_file(
+    const fs::path& part,
+    const fs::path& dest,
+    bool allow_replace)
+{
+    CommitResult out;
+    std::error_code ec;
+    if (fs::is_directory(dest, ec)) {
+        out.err = "Cannot overwrite directory.";
+        out.issue = Issue::PathInvalid;
+        return out;
+    }
+    ec.clear();
+    const bool exists = fs::exists(dest, ec) && !ec;
+    ec.clear();
+    if (exists && !allow_replace) {
+        out.err = "The destination appeared during the copy.";
+        out.issue = Issue::Exists;
+        return out;
+    }
+#if defined(_WIN32)
+    if (exists) {
+        if (ReplaceFileW(dest.c_str(), part.c_str(), nullptr, 0, nullptr, nullptr)) {
+            out.ok = true;
+            return out;
+        }
+        out.keep_temp = true;
+        out.err = "Could not replace the destination (error "
+            + std::to_string(GetLastError()) + ").";
+        out.issue = Issue::Failed;
+        return out;
+    }
+    if (MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        out.ok = true;
+        return out;
+    }
+    if (!allow_replace) {
+        out.keep_temp = true;
+        out.err = "Could not commit the destination (error "
+            + std::to_string(GetLastError()) + ").";
+        out.issue = Issue::Exists;
+        return out;
+    }
+    if (ReplaceFileW(dest.c_str(), part.c_str(), nullptr, 0, nullptr, nullptr)) {
+        out.ok = true;
+        return out;
+    }
+    out.keep_temp = true;
+    out.err = "Could not commit the destination (error "
+        + std::to_string(GetLastError()) + ").";
+    out.issue = Issue::Failed;
+    return out;
+#else
+    if (!allow_replace) {
+        if (::link(part.c_str(), dest.c_str()) == 0) {
+            std::error_code drop;
+            fs::remove(part, drop);
+            out.ok = true;
+            return out;
+        }
+        if (errno == EEXIST) {
+            out.err = "The destination appeared during the copy.";
+            out.issue = Issue::Exists;
+            return out;
+        }
+        out.keep_temp = true;
+        out.err = "Could not commit the destination.";
+        out.issue = Issue::Failed;
+        return out;
+    }
+    fs::rename(part, dest, ec);
+    if (!ec) {
+        out.ok = true;
+        return out;
+    }
+    out.keep_temp = true;
+    out.err = ec.message().empty() ? "Could not commit the destination." : ec.message();
+    out.issue = Issue::Failed;
+    return out;
+#endif
+}
+
+bool stream_closed(std::fstream& file, std::string& err)
+{
+    file.flush();
+    if (!file) {
+        err = "Could not finish writing the local destination.";
+        return false;
+    }
+    file.close();
+    if (file.fail()) {
+        err = "Could not finish writing the local destination.";
         return false;
     }
     return true;
 }
 
-void discard_local_part(const fs::path& part)
+bool stream_closed(std::ofstream& file, std::string& err)
 {
-    std::error_code ec;
-    fs::remove(part, ec);
+    file.flush();
+    if (!file) {
+        err = "Could not finish writing the local destination.";
+        return false;
+    }
+    file.close();
+    if (file.fail()) {
+        err = "Could not finish writing the local destination.";
+        return false;
+    }
+    return true;
 }
 
 bool is_leftover_dir(const std::error_code& ec)
@@ -700,29 +944,75 @@ CopyResult write_local_bytes(
 {
     CopyResult out;
     const fs::path path = media::path::path_from_utf8(std::string(dest_file));
-    const fs::path part = local_part_path(path);
-    std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
+    const fs::path part = create_exclusive_temp(path, out.err);
+    if (part.empty()) {
+        out.issue = Issue::Failed;
+        return out;
+    }
     std::ofstream file(part, std::ios::binary | std::ios::trunc);
     if (!file) {
+        discard_owned_temp(part);
         out.err = "Could not write the local destination.";
         out.issue = Issue::AccessDenied;
         return out;
     }
-    if (size > 0)
+    if (size > 0 && data != nullptr)
         file.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
-    if (!file) {
-        file.close();
-        discard_local_part(part);
-        out.err = "Could not finish writing the local destination.";
+    if (!stream_closed(file, out.err)) {
+        discard_owned_temp(part);
+        out.issue = Issue::Failed;
         return out;
     }
-    file.close();
-    if (!promote_local_part(part, path, out.err))
+    std::error_code ec;
+    const auto got = fs::file_size(part, ec);
+    if (ec || got != size) {
+        discard_owned_temp(part);
+        out.err = ec ? ec.message() : "Could not finish writing the local destination.";
+        out.issue = Issue::Failed;
         return out;
+    }
+    const CommitResult committed = commit_local_file(part, path, true);
+    if (!committed.ok) {
+        if (!committed.keep_temp)
+            discard_owned_temp(part);
+        out.err = committed.err;
+        out.issue = committed.issue == Issue::None ? Issue::Failed : committed.issue;
+        return out;
+    }
     out.ok = true;
     out.bytes = size;
     return out;
+}
+
+bool leaf_segment_ok(std::string_view leaf)
+{
+    if (leaf.empty() || leaf == "." || leaf == "..")
+        return false;
+    for (unsigned char c : leaf) {
+        if (c < 0x20 || c == 0x7f || c == '/')
+            return false;
+#if defined(_WIN32)
+        if (c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+            return false;
+#endif
+    }
+#if defined(_WIN32)
+    if (leaf.back() == '.' || leaf.back() == ' ')
+        return false;
+    std::string stem(leaf);
+    const auto dot = stem.find('.');
+    if (dot != std::string::npos)
+        stem.resize(dot);
+    for (char& c : stem)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul")
+        return false;
+    if (stem.size() == 4
+        && (stem.compare(0, 3, "com") == 0 || stem.compare(0, 3, "lpt") == 0)
+        && stem[3] >= '1' && stem[3] <= '9')
+        return false;
+#endif
+    return true;
 }
 
 } // namespace
@@ -837,6 +1127,98 @@ DestInfo dest_stat(std::string_view uri)
     return out;
 }
 
+SourceIdentity source_identity(std::string_view uri)
+{
+    SourceIdentity out;
+    const DestInfo st = dest_stat(uri);
+    if (!st.ok || !st.exists || st.is_dir || st.is_link)
+        return out;
+    out.size = st.size;
+    out.size_known = st.size_known;
+    out.mtime = st.mtime;
+    if (classify(uri) != Kind::None) {
+        out.mtime_known = st.mtime != 0;
+        out.ok = out.size_known || out.mtime_known;
+        return out;
+    }
+    const fs::path path = media::path::path_from_utf8(std::string(uri));
+#if defined(_WIN32)
+    const HANDLE handle = CreateFileW(
+        path.c_str(),
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (GetFileInformationByHandle(handle, &info)) {
+            out.have_index = true;
+            out.volume = info.dwVolumeSerialNumber;
+            out.index = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32)
+                | info.nFileIndexLow;
+            out.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32)
+                | info.nFileSizeLow;
+            out.size_known = true;
+            ULARGE_INTEGER ticks{};
+            ticks.LowPart = info.ftLastWriteTime.dwLowDateTime;
+            ticks.HighPart = info.ftLastWriteTime.dwHighDateTime;
+            out.mtime = static_cast<std::int64_t>(ticks.QuadPart);
+            out.mtime_known = true;
+        }
+        CloseHandle(handle);
+    }
+#else
+    struct stat st_buf {};
+    if (::stat(path.c_str(), &st_buf) == 0) {
+        out.have_index = true;
+        out.volume = static_cast<std::uint64_t>(st_buf.st_dev);
+        out.index = static_cast<std::uint64_t>(st_buf.st_ino);
+        out.size = static_cast<std::uint64_t>(st_buf.st_size);
+        out.size_known = true;
+        out.mtime_known = true;
+#if defined(__APPLE__)
+        out.mtime = static_cast<std::int64_t>(st_buf.st_mtimespec.tv_sec) * 1000000000LL
+            + static_cast<std::int64_t>(st_buf.st_mtimespec.tv_nsec);
+#else
+        out.mtime = static_cast<std::int64_t>(st_buf.st_mtim.tv_sec) * 1000000000LL
+            + static_cast<std::int64_t>(st_buf.st_mtim.tv_nsec);
+#endif
+    }
+#endif
+    out.ok = out.have_index;
+    return out;
+}
+
+bool same_source(const SourceIdentity& before, const SourceIdentity& after)
+{
+    if (!before.ok || !after.ok)
+        return false;
+    if (before.size_known && !after.size_known)
+        return false;
+    if (before.mtime_known && !after.mtime_known)
+        return false;
+    if (before.have_index && !after.have_index)
+        return false;
+    const bool size_ok = before.size_known && after.size_known;
+    const bool time_ok = before.mtime_known && after.mtime_known;
+    const bool index_ok = before.have_index && after.have_index;
+    if (!size_ok && !time_ok && !index_ok)
+        return false;
+    if (size_ok && before.size != after.size)
+        return false;
+    if (time_ok && before.mtime != after.mtime)
+        return false;
+    if (before.have_index || after.have_index) {
+        if (!index_ok
+            || before.volume != after.volume
+            || before.index != after.index)
+            return false;
+    }
+    return true;
+}
+
 std::string leaf_name(std::string_view uri)
 {
     switch (classify(uri)) {
@@ -889,6 +1271,8 @@ std::string leaf_name(std::string_view uri)
 
 std::string join_dest(std::string_view dest_folder, std::string_view leaf)
 {
+    if (!leaf.empty() && !leaf_segment_ok(leaf))
+        return {};
     if (leaf.empty())
         return std::string(dest_folder);
     switch (classify(dest_folder)) {
@@ -1088,8 +1472,14 @@ CollectResult collect_copy_at(
     const CollectHooks& hooks)
 {
     CollectResult out;
+    if (dest.empty()) {
+        out.err = "The destination is empty.";
+        out.issue = Issue::PathInvalid;
+        return out;
+    }
+    std::unordered_set<std::string> seen;
     collect_into(
-        src, std::string(dest), out.nodes, out.faults, filter, 0, hooks, out.cancelled);
+        src, std::string(dest), out.nodes, out.faults, filter, 0, hooks, out.cancelled, seen);
     return out;
 }
 
@@ -1194,12 +1584,153 @@ void take_ftp(CopyResult& out, const ftp::OpResult& put)
 #endif
 }
 
+namespace {
+
+bool local_bytes_match(
+    const fs::path& left,
+    const fs::path& right,
+    const CancelCheck& cancel,
+    bool& cancelled,
+    std::string& err)
+{
+    cancelled = false;
+    std::ifstream a(left, std::ios::binary);
+    std::ifstream b(right, std::ios::binary);
+    if (!a || !b) {
+        err = "Could not read the copy back.";
+        return false;
+    }
+    constexpr std::size_t k_buf = 256u * 1024u;
+    std::vector<char> left_buf(k_buf);
+    std::vector<char> right_buf(k_buf);
+    for (;;) {
+        if (stop_now(cancel)) {
+            cancelled = true;
+            err = "Cancelled";
+            return false;
+        }
+        a.read(left_buf.data(), static_cast<std::streamsize>(left_buf.size()));
+        b.read(right_buf.data(), static_cast<std::streamsize>(right_buf.size()));
+        const auto got_left = a.gcount();
+        const auto got_right = b.gcount();
+        if (got_left != got_right
+            || (got_left > 0 && std::memcmp(left_buf.data(), right_buf.data(), static_cast<std::size_t>(got_left)) != 0)) {
+            err = "Destination does not match the source.";
+            return false;
+        }
+        if (got_left <= 0)
+            break;
+    }
+    if (a.bad() || b.bad()) {
+        err = "Could not read the copy back.";
+        return false;
+    }
+    return true;
+}
+
+bool local_prefix_matches(
+    const fs::path& source,
+    const fs::path& dest,
+    std::uint64_t bytes,
+    const CancelCheck& cancel,
+    bool& cancelled,
+    std::string& err)
+{
+    cancelled = false;
+    std::ifstream src(source, std::ios::binary);
+    std::ifstream out(dest, std::ios::binary);
+    if (!src || !out) {
+        err = "Could not read the existing destination.";
+        return false;
+    }
+    constexpr std::size_t k_buf = 256u * 1024u;
+    std::vector<char> left_buf(k_buf);
+    std::vector<char> right_buf(k_buf);
+    std::uint64_t left = bytes;
+    while (left > 0) {
+        if (stop_now(cancel)) {
+            cancelled = true;
+            err = "Cancelled";
+            return false;
+        }
+        const std::size_t want = static_cast<std::size_t>(
+            (std::min)(left, static_cast<std::uint64_t>(k_buf)));
+        src.read(left_buf.data(), static_cast<std::streamsize>(want));
+        out.read(right_buf.data(), static_cast<std::streamsize>(want));
+        const auto got_left = src.gcount();
+        const auto got_right = out.gcount();
+        if (got_left != got_right
+            || got_left != static_cast<std::streamsize>(want)
+            || std::memcmp(left_buf.data(), right_buf.data(), static_cast<std::size_t>(got_left)) != 0) {
+            err = "The existing file does not match the source.";
+            return false;
+        }
+        left -= static_cast<std::uint64_t>(got_left);
+    }
+    if (src.bad() || out.bad()) {
+        err = "Could not read the existing destination.";
+        return false;
+    }
+    return true;
+}
+
+bool local_tail_matches(
+    const fs::path& source,
+    const fs::path& dest,
+    std::uint64_t offset,
+    const CancelCheck& cancel,
+    bool& cancelled,
+    std::string& err)
+{
+    cancelled = false;
+    std::ifstream src(source, std::ios::binary);
+    std::ifstream out(dest, std::ios::binary);
+    if (!src || !out) {
+        err = "Could not read the copy back.";
+        return false;
+    }
+    out.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!out) {
+        err = "Destination does not match the source.";
+        return false;
+    }
+    constexpr std::size_t k_buf = 256u * 1024u;
+    std::vector<char> left_buf(k_buf);
+    std::vector<char> right_buf(k_buf);
+    for (;;) {
+        if (stop_now(cancel)) {
+            cancelled = true;
+            err = "Cancelled";
+            return false;
+        }
+        src.read(left_buf.data(), static_cast<std::streamsize>(left_buf.size()));
+        out.read(right_buf.data(), static_cast<std::streamsize>(right_buf.size()));
+        const auto got_left = src.gcount();
+        const auto got_right = out.gcount();
+        if (got_left != got_right
+            || (got_left > 0 && std::memcmp(left_buf.data(), right_buf.data(), static_cast<std::size_t>(got_left)) != 0)) {
+            err = "Destination does not match the source.";
+            return false;
+        }
+        if (got_left <= 0)
+            break;
+    }
+    if (src.bad() || out.bad()) {
+        err = "Could not read the copy back.";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 [[nodiscard]] CopyResult copy_local_resume(
     const fs::path& from,
     const fs::path& to,
     CopyWriteMode write_mode,
     const ByteProgress& on_progress,
-    const CancelCheck& cancel)
+    const CancelCheck& cancel,
+    bool verify)
 {
     CopyResult out;
     std::error_code ec;
@@ -1212,6 +1743,16 @@ void take_ftp(CopyResult& out, const ftp::OpResult& put)
         out.err = "Source and destination are the same file.";
         out.issue = Issue::PathInvalid;
         return out;
+    }
+    const bool create_only = write_mode == CopyWriteMode::Create;
+    if (create_only) {
+        if (fs::exists(to, ec) && !ec) {
+            out.err = "The destination appeared during the copy.";
+            out.issue = Issue::Exists;
+            return out;
+        }
+        ec.clear();
+        write_mode = CopyWriteMode::Replace;
     }
 
     const std::uint64_t src_size = fs::file_size(from, ec);
@@ -1227,35 +1768,222 @@ void take_ftp(CopyResult& out, const ftp::OpResult& put)
 
     CopyWriteMode mode = write_mode;
     if (mode == CopyWriteMode::Reget) {
-        if (dest_size == 0 || src_size <= dest_size) {
-            // MC falls back to overwrite when reget cannot apply.
+        if (dest_size == 0) {
             mode = CopyWriteMode::Replace;
+        } else if (src_size <= dest_size) {
+            out.err = "Reget cannot continue. The destination is not a shorter copy of the source.";
+            out.issue = Issue::Failed;
+            return out;
+        } else {
+            bool cancelled = false;
+            if (!local_prefix_matches(from, to, dest_size, cancel, cancelled, out.err)) {
+                out.cancelled = cancelled;
+                if (out.err.empty())
+                    out.err = "The existing file does not match the source.";
+                out.issue = cancelled ? Issue::None : Issue::Failed;
+                return out;
+            }
         }
     }
 
     if (mode == CopyWriteMode::Replace) {
-        const fs::path part = local_part_path(to);
-        fs::create_directories(to.parent_path(), ec);
         if (stop_now(cancel)) {
             out.cancelled = true;
             out.err = "Cancelled";
             return out;
         }
-        fs::copy_file(from, part, fs::copy_options::overwrite_existing, ec);
+        const fs::path parent = to.parent_path();
+        if (!parent.empty()) {
+            ec.clear();
+            fs::create_directories(parent, ec);
+            if (ec) {
+                out.err = ec.message();
+                out.issue = from_ec(ec);
+                return out;
+            }
+        }
+        const fs::path part = create_exclusive_temp(to, out.err);
+        if (part.empty()) {
+            out.issue = Issue::Failed;
+            return out;
+        }
+        std::ifstream in(from, std::ios::binary);
+        std::ofstream file(part, std::ios::binary | std::ios::trunc);
+        if (!in || !file) {
+            discard_owned_temp(part);
+            out.err = "Could not open the local source.";
+            out.issue = Issue::AccessDenied;
+            return out;
+        }
+        constexpr std::size_t k_buf = 256u * 1024u;
+        std::vector<char> buf(k_buf);
+        std::uint64_t written = 0;
+        while (in) {
+            if (stop_now(cancel)) {
+                file.close();
+                discard_owned_temp(part);
+                out.cancelled = true;
+                out.err = "Cancelled";
+                return out;
+            }
+            in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+            const auto n = in.gcount();
+            if (n <= 0)
+                break;
+            file.write(buf.data(), n);
+            if (!file) {
+                file.close();
+                discard_owned_temp(part);
+                out.err = "Could not write the local destination.";
+                out.issue = Issue::Failed;
+                return out;
+            }
+            written += static_cast<std::uint64_t>(n);
+            if (on_progress)
+                on_progress(written, src_size);
+        }
+        if (in.bad() || !stream_closed(file, out.err) || written != src_size) {
+            discard_owned_temp(part);
+            if (out.err.empty())
+                out.err = "Could not finish writing the local destination.";
+            out.issue = Issue::Failed;
+            return out;
+        }
+        const auto got = fs::file_size(part, ec);
+        if (ec || got != src_size) {
+            discard_owned_temp(part);
+            out.err = ec ? ec.message() : "Could not finish writing the local destination.";
+            out.issue = Issue::Failed;
+            return out;
+        }
+        if (verify) {
+            bool cancelled = false;
+            if (!local_bytes_match(from, part, cancel, cancelled, out.err)) {
+                discard_owned_temp(part);
+                if (cancelled) {
+                    out.cancelled = true;
+                    out.issue = Issue::None;
+                } else {
+                    out.issue = Issue::Failed;
+                }
+                return out;
+            }
+        }
+        if (stop_now(cancel)) {
+            discard_owned_temp(part);
+            out.cancelled = true;
+            out.err = "Cancelled";
+            return out;
+        }
+        const CommitResult committed = commit_local_file(part, to, !create_only);
+        if (!committed.ok) {
+            if (!committed.keep_temp)
+                discard_owned_temp(part);
+            out.err = committed.err;
+            out.issue = committed.issue == Issue::None ? Issue::Failed : committed.issue;
+            return out;
+        }
+        out.ok = true;
+        out.bytes = src_size;
+        return out;
+    }
+
+    if (mode == CopyWriteMode::Append) {
+        const fs::path parent = to.parent_path();
+        if (!parent.empty()) {
+            ec.clear();
+            fs::create_directories(parent, ec);
+            if (ec) {
+                out.err = ec.message();
+                out.issue = from_ec(ec);
+                return out;
+            }
+        }
+        const fs::path part = create_exclusive_temp(to, out.err);
+        if (part.empty()) {
+            out.issue = Issue::Failed;
+            return out;
+        }
+        std::ofstream file(part, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            discard_owned_temp(part);
+            out.err = "Could not write the local destination.";
+            out.issue = Issue::AccessDenied;
+            return out;
+        }
+        const std::uint64_t total = dest_size + src_size;
+        std::uint64_t written = 0;
+        auto pump = [&](const fs::path& piece) -> bool {
+            std::ifstream input(piece, std::ios::binary);
+            if (!input) {
+                out.err = "Could not open the local source.";
+                out.issue = Issue::AccessDenied;
+                return false;
+            }
+            constexpr std::size_t k_buf = 256u * 1024u;
+            std::vector<char> buf(k_buf);
+            while (input) {
+                if (stop_now(cancel)) {
+                    out.cancelled = true;
+                    out.err = "Cancelled";
+                    out.issue = Issue::None;
+                    return false;
+                }
+                input.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+                const auto n = input.gcount();
+                if (n <= 0)
+                    break;
+                file.write(buf.data(), n);
+                if (!file) {
+                    out.err = "Could not write the local destination.";
+                    out.issue = Issue::Failed;
+                    return false;
+                }
+                written += static_cast<std::uint64_t>(n);
+                if (on_progress)
+                    on_progress(written, total);
+            }
+            if (input.bad()) {
+                out.err = "Could not read the local source.";
+                out.issue = Issue::Failed;
+                return false;
+            }
+            return true;
+        };
+        ec.clear();
+        const bool have_dest = fs::exists(to, ec) && !ec;
+        if ((have_dest && !pump(to)) || !pump(from) || !stream_closed(file, out.err) || written != total) {
+            file.close();
+            discard_owned_temp(part);
+            if (!out.cancelled && out.issue == Issue::None)
+                out.issue = Issue::Failed;
+            if (out.err.empty())
+                out.err = "Could not finish writing the local destination.";
+            return out;
+        }
+        const CommitResult committed = commit_local_file(part, to, true);
+        if (!committed.ok) {
+            if (!committed.keep_temp)
+                discard_owned_temp(part);
+            out.err = committed.err;
+            out.issue = committed.issue == Issue::None ? Issue::Failed : committed.issue;
+            return out;
+        }
+        out.ok = true;
+        out.bytes = written;
+        return out;
+    }
+
+    const fs::path parent = to.parent_path();
+    if (!parent.empty()) {
+        ec.clear();
+        fs::create_directories(parent, ec);
         if (ec) {
-            discard_local_part(part);
             out.err = ec.message();
             out.issue = from_ec(ec);
             return out;
         }
-        if (!promote_local_part(part, to, out.err))
-            return out;
-        out.ok = true;
-        out.bytes = fs::file_size(to, ec);
-        return out;
     }
-
-    fs::create_directories(to.parent_path(), ec);
     std::ifstream in(from, std::ios::binary);
     if (!in) {
         out.err = "Could not open the local source.";
@@ -1296,7 +2024,7 @@ void take_ftp(CopyResult& out, const ftp::OpResult& put)
 
     constexpr std::size_t k_buf = 256u * 1024u;
     std::vector<char> buf(k_buf);
-    std::uint64_t done = skip;
+    std::uint64_t done = mode == CopyWriteMode::Append ? dest_size : skip;
     const std::uint64_t total = mode == CopyWriteMode::Append
         ? (dest_size + src_size)
         : src_size;
@@ -1307,7 +2035,6 @@ void take_ftp(CopyResult& out, const ftp::OpResult& put)
         if (stop_now(cancel)) {
             out.cancelled = true;
             out.err = "Cancelled";
-            // Keep the short destination so a later Reget can continue (MC Keep).
             return out;
         }
         in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
@@ -1329,28 +2056,223 @@ void take_ftp(CopyResult& out, const ftp::OpResult& put)
         out.issue = Issue::Failed;
         return out;
     }
+    if (!stream_closed(out_file, out.err)) {
+        out.issue = Issue::Failed;
+        return out;
+    }
+    if (done != total) {
+        out.err = "Could not finish writing the local destination.";
+        out.issue = Issue::Failed;
+        return out;
+    }
+    if (verify && mode == CopyWriteMode::Reget) {
+        bool cancelled = false;
+        if (!local_bytes_match(from, to, cancel, cancelled, out.err)) {
+            if (cancelled)
+                out.cancelled = true;
+            else
+                out.issue = Issue::Failed;
+            return out;
+        }
+    }
+    if (verify && mode == CopyWriteMode::Append) {
+        bool cancelled = false;
+        if (!local_tail_matches(from, to, dest_size, cancel, cancelled, out.err)) {
+            if (cancelled)
+                out.cancelled = true;
+            else
+                out.issue = Issue::Failed;
+            return out;
+        }
+    }
     out.ok = true;
     out.bytes = done;
     return out;
 }
+
+namespace {
+
+void confirm_dest_size(CopyResult& out, std::string_view dest_uri, std::uint64_t expected)
+{
+    if (!out.ok)
+        return;
+    const DestInfo st = dest_stat(dest_uri);
+    if (!st.ok) {
+        if (st.issue == Issue::NotFound) {
+            out.ok = false;
+            out.bytes = 0;
+            out.err = "The destination is missing after the copy.";
+            out.issue = Issue::NotFound;
+        }
+        return;
+    }
+    if (!st.exists) {
+        out.ok = false;
+        out.bytes = 0;
+        out.err = "The destination is missing after the copy.";
+        out.issue = Issue::NotFound;
+        return;
+    }
+    if (st.is_dir || st.is_link) {
+        out.ok = false;
+        out.err = "The destination is not a file.";
+        out.issue = Issue::PathInvalid;
+        return;
+    }
+    if (!st.size_known)
+        return;
+    if (st.size != expected) {
+        out.ok = false;
+        out.bytes = st.size;
+        out.err = "Destination size does not match the source.";
+        out.issue = Issue::Failed;
+    }
+}
+
+fs::path stage_file(std::string& err)
+{
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec);
+    if (ec) {
+        err = ec.message();
+        return {};
+    }
+    return create_exclusive_temp(dir / "stage.bin", err);
+}
+
+CopyResult deliver_local_to_vfs(
+    const VfsBrowse& dest,
+    const fs::path& local,
+    std::uint64_t expected,
+    const ByteProgress& on_progress,
+    const CancelCheck& cancel,
+    CopyWriteMode write_mode)
+{
+    CopyResult out;
+    if (write_mode == CopyWriteMode::Create) {
+        const DestInfo existing = dest_stat(format_vfs_browse(dest));
+        if (!existing.ok && existing.issue != Issue::NotFound) {
+            out.err = existing.err.empty() ? "Could not check the destination." : existing.err;
+            out.issue = existing.issue == Issue::None ? Issue::Failed : existing.issue;
+            return out;
+        }
+        if (existing.ok && existing.exists) {
+            out.err = "The destination appeared during the copy.";
+            out.issue = Issue::Exists;
+            return out;
+        }
+    }
+    if (stop_now(cancel)) {
+        out.cancelled = true;
+        out.err = "Cancelled";
+        return out;
+    }
+    if (pm::node::is_device_mount(dest.mount)) {
+        const auto put = pm::vfs::phone::write_file(
+            dest.mount,
+            dest.path,
+            local,
+            [&](std::uint64_t have, std::uint64_t total) {
+                if (on_progress)
+                    on_progress(have, total);
+            },
+            cancel);
+        out.ok = put.ok;
+        out.err = put.err;
+        if (!put.ok) {
+            if (cancel && cancel()) {
+                out.cancelled = true;
+                out.err = "Cancelled";
+            } else {
+                out.issue = Issue::Failed;
+            }
+            return out;
+        }
+        out.bytes = expected;
+        confirm_dest_size(out, format_vfs_browse(dest), expected);
+        return out;
+    }
+    std::string base;
+    std::string bearer;
+    if (!vfs_session(base, bearer, out.err))
+        return out;
+    if (bearer.empty()) {
+        out.err = "Sign in to upload to Tanit VFS.";
+        return out;
+    }
+    if (stop_now(cancel)) {
+        out.cancelled = true;
+        out.err = "Cancelled";
+        return out;
+    }
+    const auto upload = pm::cms::upload_vfs_file(
+        base, bearer, local, dest.mount, dest.path);
+    out.ok = upload.ok;
+    out.err = upload.err;
+    if (!upload.ok)
+        out.issue = from_http(upload.http_status);
+    else {
+        out.bytes = expected;
+        confirm_dest_size(out, format_vfs_browse(dest), expected);
+    }
+    return out;
+}
+
+} // namespace
 
 CopyResult copy_file(
     std::string_view src,
     std::string_view dest_file,
     ByteProgress on_progress,
     CancelCheck cancel,
-    CopyWriteMode write_mode)
+    CopyWriteMode write_mode,
+    bool verify)
 {
     CopyResult out;
+    if (dest_file.empty()) {
+        out.err = "The destination is empty.";
+        out.issue = Issue::PathInvalid;
+        return out;
+    }
     if (stop_now(cancel)) {
         out.cancelled = true;
         out.err = "Cancelled";
         return out;
     }
+    const auto same_place = [](std::string_view uri) {
+        std::string folded(uri);
+        while (folded.size() > 1 && (folded.back() == '/' || folded.back() == '\\'))
+            folded.pop_back();
+        for (char& ch : folded) {
+            if (ch == '\\')
+                ch = '/';
+        }
+        return folded;
+    };
+    if (!src.empty() && same_place(src) == same_place(dest_file)) {
+        out.err = "Source and destination are the same file.";
+        out.issue = Issue::PathInvalid;
+        return out;
+    }
+    if (write_mode == CopyWriteMode::Create) {
+        const DestInfo existing = dest_stat(dest_file);
+        if (!existing.ok && existing.issue != Issue::NotFound) {
+            out.err = existing.err.empty() ? "Could not check the destination." : existing.err;
+            out.issue = existing.issue == Issue::None ? Issue::Failed : existing.issue;
+            return out;
+        }
+        if (existing.ok && existing.exists) {
+            out.err = "The destination appeared during the copy.";
+            out.issue = Issue::Exists;
+            return out;
+        }
+    }
     const Kind src_kind = classify(src);
     const Kind dest_kind = classify(dest_file);
+    const bool resume = write_mode == CopyWriteMode::Append
+        || write_mode == CopyWriteMode::Reget;
     if (src_kind == Kind::Mtp || dest_kind == Kind::Mtp) {
-        if (write_mode != CopyWriteMode::Replace) {
+        if (resume) {
             out.err = "Append/Reget is only available for local files.";
             out.issue = Issue::Failed;
             return out;
@@ -1375,10 +2297,10 @@ CopyResult copy_file(
     if (src_kind == Kind::None && dest_kind == Kind::None) {
         const fs::path from = media::path::path_from_utf8(std::string(src));
         const fs::path to = media::path::path_from_utf8(std::string(dest_file));
-        return copy_local_resume(from, to, write_mode, on_progress, cancel);
+        return copy_local_resume(from, to, write_mode, on_progress, cancel, verify);
     }
 
-    if (write_mode != CopyWriteMode::Replace) {
+    if (resume) {
         out.err = "Append/Reget is only available for local files.";
         out.issue = Issue::Failed;
         return out;
@@ -1398,7 +2320,15 @@ CopyResult copy_file(
         take_ssh(out, put);
         if (out.ok) {
             std::error_code ec;
-            out.bytes = fs::file_size(media::path::path_from_utf8(std::string(src)), ec);
+            const auto size = fs::file_size(media::path::path_from_utf8(std::string(src)), ec);
+            if (ec) {
+                out.ok = false;
+                out.err = ec.message();
+                out.issue = from_ec(ec);
+                return out;
+            }
+            out.bytes = size;
+            confirm_dest_size(out, dest_file, size);
         }
         return out;
     }
@@ -1417,7 +2347,15 @@ CopyResult copy_file(
         take_ftp(out, put);
         if (out.ok) {
             std::error_code ec;
-            out.bytes = fs::file_size(media::path::path_from_utf8(std::string(src)), ec);
+            const auto size = fs::file_size(media::path::path_from_utf8(std::string(src)), ec);
+            if (ec) {
+                out.ok = false;
+                out.err = ec.message();
+                out.issue = from_ec(ec);
+                return out;
+            }
+            out.bytes = size;
+            confirm_dest_size(out, dest_file, size);
         }
         return out;
     }
@@ -1433,59 +2371,15 @@ CopyResult copy_file(
             out.err = "Cancelled";
             return out;
         }
-        if (pm::node::is_device_mount(dest.mount)) {
-            const fs::path local = media::path::path_from_utf8(std::string(src));
-            std::error_code ec;
-            const auto size = fs::file_size(local, ec);
-            if (ec) {
-                out.err = "Could not open the local file.";
-                out.issue = Issue::Failed;
-                return out;
-            }
-            const auto put = pm::vfs::phone::write_file(
-                dest.mount, dest.path, local,
-                [&](std::uint64_t have, std::uint64_t total) {
-                    if (on_progress)
-                        on_progress(have, total);
-                },
-                cancel);
-            out.ok = put.ok;
-            out.err = put.err;
-            if (!put.ok) {
-                if (cancel && cancel()) {
-                    out.cancelled = true;
-                    out.err = "Cancelled";
-                } else {
-                    out.issue = Issue::Failed;
-                }
-            }
-            if (out.ok)
-                out.bytes = size;
+        const fs::path local = media::path::path_from_utf8(std::string(src));
+        std::error_code ec;
+        const auto size = fs::file_size(local, ec);
+        if (ec) {
+            out.err = "Could not open the local file.";
+            out.issue = from_ec(ec);
             return out;
         }
-        std::string base;
-        std::string bearer;
-        if (!vfs_session(base, bearer, out.err))
-            return out;
-        if (bearer.empty()) {
-            out.err = "Sign in to upload to Tanit VFS.";
-            return out;
-        }
-        const auto upload = pm::cms::upload_vfs_file(
-            base,
-            bearer,
-            media::path::path_from_utf8(std::string(src)),
-            dest.mount,
-            dest.path);
-        out.ok = upload.ok;
-        out.err = upload.err;
-        if (!upload.ok)
-            out.issue = from_http(upload.http_status);
-        if (out.ok) {
-            std::error_code ec;
-            out.bytes = fs::file_size(media::path::path_from_utf8(std::string(src)), ec);
-        }
-        return out;
+        return deliver_local_to_vfs(dest, local, static_cast<std::uint64_t>(size), on_progress, cancel, write_mode);
     }
 
     if (src_kind == Kind::Ssh) {
@@ -1500,7 +2394,15 @@ CopyResult copy_file(
             take_ssh(out, got);
             if (out.ok) {
                 std::error_code ec;
-                out.bytes = fs::file_size(media::path::path_from_utf8(std::string(dest_file)), ec);
+                const auto sz = fs::file_size(media::path::path_from_utf8(std::string(dest_file)), ec);
+                if (ec) {
+                    out.ok = false;
+                    out.err = ec.message();
+                    out.issue = from_ec(ec);
+                    return out;
+                }
+                out.bytes = sz;
+                confirm_dest_size(out, dest_file, static_cast<std::uint64_t>(sz));
             }
             return out;
         }
@@ -1514,61 +2416,96 @@ CopyResult copy_file(
                 source, dest, on_progress, cancel);
             take_ssh(out, copied);
             if (out.ok) {
-                const auto st = ssh::Client::instance().stat(dest);
-                if (st.ok)
-                    out.bytes = st.size;
+                const auto src_st = ssh::Client::instance().stat(source);
+                const auto dst_st = ssh::Client::instance().stat(dest);
+                if (!dst_st.ok || !dst_st.exists) {
+                    out.ok = false;
+                    out.err = "The destination is missing after the copy.";
+                    out.issue = Issue::NotFound;
+                    return out;
+                }
+                if (src_st.ok && src_st.exists && src_st.size != dst_st.size) {
+                    out.ok = false;
+                    out.err = "Destination size does not match the source.";
+                    out.issue = Issue::Failed;
+                    return out;
+                }
+                out.bytes = dst_st.size;
             }
             return out;
         }
-        const auto got = ssh::Client::instance().get(
-            source, k_ram_copy_max, on_progress);
-        if (!got.ok) {
-            out.err = got.err.empty()
-                ? "Remote file is too large to copy in memory (512 MiB)."
-                : got.err;
-            out.issue = from_ssh(got.fail);
+        if (stop_now(cancel)) {
+            out.cancelled = true;
+            out.err = "Cancelled";
             return out;
+        }
+        std::string stage_err;
+        const fs::path stage = stage_file(stage_err);
+        if (stage.empty()) {
+            out.err = stage_err.empty() ? "Could not create a temporary file." : stage_err;
+            out.issue = Issue::Failed;
+            return out;
+        }
+        const auto staged = ssh::Client::instance().get_to_path(
+            source, media::path::path_to_utf8(stage), on_progress, cancel);
+        take_ssh(out, staged);
+        if (!out.ok) {
+            discard_owned_temp(stage);
+            return out;
+        }
+        out.ok = false;
+        std::error_code stage_ec;
+        const auto staged_size = fs::file_size(stage, stage_ec);
+        if (stage_ec) {
+            discard_owned_temp(stage);
+            out.ok = false;
+            out.err = stage_ec.message();
+            out.issue = from_ec(stage_ec);
+            return out;
+        }
+        {
+            const auto src_st = ssh::Client::instance().stat(source);
+            if (src_st.ok && src_st.exists && src_st.size != static_cast<std::uint64_t>(staged_size)) {
+                discard_owned_temp(stage);
+                out.err = "The downloaded file does not match the source.";
+                out.issue = Issue::Failed;
+                return out;
+            }
         }
         if (dest_kind == Kind::Ftp) {
             ftp::Address dest;
             if (!ftp::parse(dest_file, dest)) {
+                discard_owned_temp(stage);
+                out.ok = false;
                 out.err = "Invalid ftp:// destination.";
                 return out;
             }
-            const auto put = ftp::Client::instance().put_bytes(
-                dest,
-                std::string_view(
-                    reinterpret_cast<const char*>(got.bytes.data()),
-                    got.bytes.size()),
-                on_progress,
-                cancel);
+            const auto put = ftp::Client::instance().put_path(
+                dest, media::path::path_to_utf8(stage), on_progress, cancel);
             take_ftp(out, put);
-            out.bytes = got.bytes.size();
+            discard_owned_temp(stage);
+            if (out.ok) {
+                out.bytes = staged_size;
+                confirm_dest_size(out, dest_file, staged_size);
+            }
             return out;
         }
-        std::string base;
-        std::string bearer;
-        if (!vfs_session(base, bearer, out.err))
-            return out;
-        if (bearer.empty()) {
-            out.err = "Sign in to upload to Tanit VFS.";
+        if (dest_kind == Kind::Vfs) {
+            VfsBrowse dest;
+            if (!parse_vfs_browse(dest_file, dest)) {
+                discard_owned_temp(stage);
+                out.ok = false;
+                out.err = "Invalid vfs:// destination.";
+                return out;
+            }
+            out = deliver_local_to_vfs(dest, stage, staged_size, on_progress, cancel, write_mode);
+            discard_owned_temp(stage);
             return out;
         }
-        VfsBrowse dest;
-        if (!parse_vfs_browse(dest_file, dest)) {
-            out.err = "Invalid vfs:// destination.";
-            return out;
-        }
-        const auto upload = pm::cms::upload_vfs_bytes(
-            base,
-            bearer,
-            got.bytes.data(),
-            got.bytes.size(),
-            dest.mount,
-            dest.path);
-        out.ok = upload.ok;
-        out.err = upload.err;
-        out.bytes = got.bytes.size();
+        discard_owned_temp(stage);
+        out.ok = false;
+        out.err = "Unsupported copy pair.";
+        out.issue = Issue::Failed;
         return out;
     }
 
@@ -1582,14 +2519,12 @@ CopyResult copy_file(
             fs::path dest = media::path::path_from_utf8(std::string(dest_file));
             std::error_code dest_ec;
             if (fs::is_directory(dest, dest_ec)) {
-                const auto slash = source.path.find_last_of('/');
-                const std::string leaf = slash == std::string::npos
-                    ? source.path
-                    : source.path.substr(slash + 1);
-                dest /= leaf;
+                out.err = "The destination is a folder.";
+                out.issue = Issue::PathInvalid;
+                return out;
             }
             GetOptions options;
-            options.overwrite = true;
+            options.overwrite = write_mode != CopyWriteMode::Create;
             options.skip_existing = false;
             options.keep_partial = false;
             options.on_progress = on_progress;
@@ -1606,75 +2541,91 @@ CopyResult copy_file(
             }
             return out;
         }
-        const auto raw = Client::read_bytes(source);
-        if (!raw.ok) {
-            out.err = raw.err.empty() ? "Unable to read the VFS file." : raw.err;
+        if (stop_now(cancel)) {
+            out.cancelled = true;
+            out.err = "Cancelled";
+            return out;
+        }
+        std::string stage_err;
+        const fs::path stage = stage_file(stage_err);
+        if (stage.empty()) {
+            out.err = stage_err.empty() ? "Could not create a temporary file." : stage_err;
             out.issue = Issue::Failed;
             return out;
         }
-        if (raw.bytes.size() > k_ram_copy_max) {
-            out.err = "VFS file is too large to copy in memory (512 MiB).";
+        GetOptions options;
+        options.overwrite = true;
+        options.keep_partial = false;
+        options.on_progress = on_progress;
+        options.cancel = cancel;
+        const auto raw = Client::read_to_file(source, stage, std::move(options));
+        if (!raw.ok) {
+            discard_owned_temp(stage);
+            out.err = raw.err.empty() ? "Unable to read the VFS file." : raw.err;
+            if (raw.err.find("cancel") != std::string::npos) {
+                out.cancelled = true;
+            } else {
+                out.issue = raw.http ? from_http(raw.http) : Issue::Failed;
+            }
+            return out;
+        }
+        out.ok = false;
+        std::error_code stage_ec;
+        const auto staged_size = fs::file_size(stage, stage_ec);
+        if (stage_ec) {
+            discard_owned_temp(stage);
+            out.err = stage_ec.message();
+            out.issue = from_ec(stage_ec);
+            return out;
+        }
+        if (static_cast<std::uint64_t>(staged_size) != raw.bytes) {
+            discard_owned_temp(stage);
+            out.err = "The downloaded file does not match the source.";
+            out.issue = Issue::Failed;
             return out;
         }
         if (dest_kind == Kind::Ssh) {
             ssh::Address dest;
             if (!ssh::parse(dest_file, dest)) {
+                discard_owned_temp(stage);
                 out.err = "Invalid ssh:// destination.";
                 return out;
             }
-            const auto put = ssh::Client::instance().put_bytes(
-                dest,
-                std::string_view(
-                    reinterpret_cast<const char*>(raw.bytes.data()),
-                    raw.bytes.size()),
-                on_progress,
-                cancel);
+            const auto put = ssh::Client::instance().put_path(
+                dest, media::path::path_to_utf8(stage), on_progress, cancel);
             take_ssh(out, put);
-            out.bytes = raw.bytes.size();
+            discard_owned_temp(stage);
+            if (out.ok) {
+                out.bytes = staged_size;
+                confirm_dest_size(out, dest_file, staged_size);
+            }
             return out;
         }
         if (dest_kind == Kind::Ftp) {
             ftp::Address dest;
             if (!ftp::parse(dest_file, dest)) {
+                discard_owned_temp(stage);
                 out.err = "Invalid ftp:// destination.";
                 return out;
             }
-            const auto put = ftp::Client::instance().put_bytes(
-                dest,
-                std::string_view(
-                    reinterpret_cast<const char*>(raw.bytes.data()),
-                    raw.bytes.size()),
-                on_progress,
-                cancel);
+            const auto put = ftp::Client::instance().put_path(
+                dest, media::path::path_to_utf8(stage), on_progress, cancel);
             take_ftp(out, put);
-            out.bytes = raw.bytes.size();
+            discard_owned_temp(stage);
+            if (out.ok) {
+                out.bytes = staged_size;
+                confirm_dest_size(out, dest_file, staged_size);
+            }
             return out;
         }
         VfsBrowse dest;
         if (!parse_vfs_browse(dest_file, dest)) {
+            discard_owned_temp(stage);
             out.err = "Invalid vfs:// destination.";
             return out;
         }
-        std::string base;
-        std::string bearer;
-        if (!vfs_session(base, bearer, out.err))
-            return out;
-        if (bearer.empty()) {
-            out.err = "Sign in to upload to Tanit VFS.";
-            return out;
-        }
-        const auto upload = pm::cms::upload_vfs_bytes(
-            base,
-            bearer,
-            raw.bytes.data(),
-            raw.bytes.size(),
-            dest.mount,
-            dest.path);
-        out.ok = upload.ok;
-        out.err = upload.err;
-        out.bytes = raw.bytes.size();
-        if (!upload.ok)
-            out.issue = from_http(upload.http_status);
+        out = deliver_local_to_vfs(dest, stage, staged_size, on_progress, cancel, write_mode);
+        discard_owned_temp(stage);
         return out;
     }
 
@@ -1690,78 +2641,108 @@ CopyResult copy_file(
             take_ftp(out, got);
             if (out.ok) {
                 std::error_code ec;
-                out.bytes = fs::file_size(media::path::path_from_utf8(std::string(dest_file)), ec);
+                const auto sz = fs::file_size(media::path::path_from_utf8(std::string(dest_file)), ec);
+                if (ec) {
+                    out.ok = false;
+                    out.err = ec.message();
+                    out.issue = from_ec(ec);
+                    return out;
+                }
+                out.bytes = sz;
+                confirm_dest_size(out, dest_file, static_cast<std::uint64_t>(sz));
             }
             return out;
         }
-        const auto got = ftp::Client::instance().get(
-            source, k_ram_copy_max, on_progress);
-        if (!got.ok) {
-            out.err = got.err.empty()
-                ? "Remote file is too large to copy in memory (512 MiB)."
-                : got.err;
-            out.issue = from_ftp(got.fail);
+        if (stop_now(cancel)) {
+            out.cancelled = true;
+            out.err = "Cancelled";
             return out;
+        }
+        std::string stage_err;
+        const fs::path stage = stage_file(stage_err);
+        if (stage.empty()) {
+            out.err = stage_err.empty() ? "Could not create a temporary file." : stage_err;
+            out.issue = Issue::Failed;
+            return out;
+        }
+        const auto staged = ftp::Client::instance().get_to_path(
+            source, media::path::path_to_utf8(stage), on_progress, cancel);
+        take_ftp(out, staged);
+        if (!out.ok) {
+            discard_owned_temp(stage);
+            return out;
+        }
+        out.ok = false;
+        std::error_code stage_ec;
+        const auto staged_size = fs::file_size(stage, stage_ec);
+        if (stage_ec) {
+            discard_owned_temp(stage);
+            out.ok = false;
+            out.err = stage_ec.message();
+            out.issue = from_ec(stage_ec);
+            return out;
+        }
+        {
+            const auto src_st = ftp::Client::instance().stat(source);
+            if (src_st.ok && src_st.exists && src_st.size != static_cast<std::uint64_t>(staged_size)) {
+                discard_owned_temp(stage);
+                out.err = "The downloaded file does not match the source.";
+                out.issue = Issue::Failed;
+                return out;
+            }
         }
         if (dest_kind == Kind::Ftp) {
             ftp::Address dest;
             if (!ftp::parse(dest_file, dest)) {
+                discard_owned_temp(stage);
+                out.ok = false;
                 out.err = "Invalid ftp:// destination.";
                 return out;
             }
-            const auto put = ftp::Client::instance().put_bytes(
-                dest,
-                std::string_view(
-                    reinterpret_cast<const char*>(got.bytes.data()),
-                    got.bytes.size()),
-                on_progress,
-                cancel);
+            const auto put = ftp::Client::instance().put_path(
+                dest, media::path::path_to_utf8(stage), on_progress, cancel);
             take_ftp(out, put);
-            out.bytes = got.bytes.size();
+            discard_owned_temp(stage);
+            if (out.ok) {
+                out.bytes = staged_size;
+                confirm_dest_size(out, dest_file, staged_size);
+            }
             return out;
         }
         if (dest_kind == Kind::Ssh) {
             ssh::Address dest;
             if (!ssh::parse(dest_file, dest)) {
+                discard_owned_temp(stage);
+                out.ok = false;
                 out.err = "Invalid ssh:// destination.";
                 return out;
             }
-            const auto put = ssh::Client::instance().put_bytes(
-                dest,
-                std::string_view(
-                    reinterpret_cast<const char*>(got.bytes.data()),
-                    got.bytes.size()),
-                on_progress,
-                cancel);
+            const auto put = ssh::Client::instance().put_path(
+                dest, media::path::path_to_utf8(stage), on_progress, cancel);
             take_ssh(out, put);
-            out.bytes = got.bytes.size();
+            discard_owned_temp(stage);
+            if (out.ok) {
+                out.bytes = staged_size;
+                confirm_dest_size(out, dest_file, staged_size);
+            }
             return out;
         }
-        std::string base;
-        std::string bearer;
-        if (!vfs_session(base, bearer, out.err))
-            return out;
-        if (bearer.empty()) {
-            out.err = "Sign in to upload to Tanit VFS.";
+        if (dest_kind == Kind::Vfs) {
+            VfsBrowse dest;
+            if (!parse_vfs_browse(dest_file, dest)) {
+                discard_owned_temp(stage);
+                out.ok = false;
+                out.err = "Invalid vfs:// destination.";
+                return out;
+            }
+            out = deliver_local_to_vfs(dest, stage, staged_size, on_progress, cancel, write_mode);
+            discard_owned_temp(stage);
             return out;
         }
-        VfsBrowse dest;
-        if (!parse_vfs_browse(dest_file, dest)) {
-            out.err = "Invalid vfs:// destination.";
-            return out;
-        }
-        const auto upload = pm::cms::upload_vfs_bytes(
-            base,
-            bearer,
-            got.bytes.data(),
-            got.bytes.size(),
-            dest.mount,
-            dest.path);
-        out.ok = upload.ok;
-        out.err = upload.err;
-        out.bytes = got.bytes.size();
-        if (!upload.ok)
-            out.issue = from_http(upload.http_status);
+        discard_owned_temp(stage);
+        out.ok = false;
+        out.err = "Unsupported copy pair.";
+        out.issue = Issue::Failed;
         return out;
     }
 
@@ -1795,9 +2776,14 @@ CopyResult copy_file(
     return out;
 }
 
-CopyResult remove_uri(std::string_view uri)
+CopyResult remove_uri(std::string_view uri, bool recursive)
 {
     CopyResult out;
+    if (uri.empty()) {
+        out.err = "The path is empty.";
+        out.issue = Issue::PathInvalid;
+        return out;
+    }
     const Kind kind = classify(uri);
     const DestInfo st = dest_stat(uri);
     // Local only: a negative stat is enough. Remote SIZE/MDTM often return
@@ -1813,7 +2799,7 @@ CopyResult remove_uri(std::string_view uri)
     case Kind::Ftp:
     case Kind::Archive: {
         ensure_builtin_backends();
-        take_vfs_op(out, default_runtime().remove(uri, false));
+        take_vfs_op(out, default_runtime().remove(uri, recursive));
         if (out.ok)
             return out;
         if (out.issue == Issue::NotFound) {
@@ -1828,7 +2814,6 @@ CopyResult remove_uri(std::string_view uri)
     }
     case Kind::Vfs: {
         ensure_panel_backends();
-        const bool recursive = st.ok && st.is_dir;
         take_vfs_op(out, default_runtime().remove(uri, recursive));
         return out;
     }
@@ -1845,6 +2830,11 @@ CopyResult remove_uri(std::string_view uri)
 CopyResult rename_uri(std::string_view src, std::string_view dest)
 {
     CopyResult out;
+    if (src.empty() || dest.empty()) {
+        out.err = "The path is empty.";
+        out.issue = Issue::PathInvalid;
+        return out;
+    }
     const Kind src_kind = classify(src);
     const Kind dest_kind = classify(dest);
     if (src_kind != dest_kind) {

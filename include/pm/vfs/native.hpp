@@ -62,8 +62,10 @@ public:
     static NativeDir open_root(const std::filesystem::path& root, Error& err);
     /// Walk every component of @p rel except the leaf. When @p create_parents
     /// is set, missing intermediate directories are created (nofollow).
+    /// @p mutate requests create and delete rights on each directory. A read
+    /// leaves it false so a folder that can be listed can still be opened.
     static NativeDir open_parent(const std::filesystem::path& root, std::string_view rel,
-                                 bool create_parents, Error& err);
+                                 bool create_parents, Error& err, bool mutate = true);
     static std::string leaf_name(std::string_view rel);
 
     /// Create @p name as a directory; ok if it already exists as a real dir.
