@@ -10,6 +10,8 @@
 #include <pm/vfs/register_builtins.hpp>
 #include <pm/vfs/uri.hpp>
 
+#include "logging/logger.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -392,7 +394,9 @@ bool should_skip_if_newer(const FileObservation& dest, const Result<FileObservat
 {
     if (!src || dest.mtime == 0 || src->mtime == 0)
         return false;
-    return src->mtime <= dest.mtime;
+    // Unix seconds on both sides. Truncating the phone's milliseconds can
+    // leave the destination one second behind, which would copy every time.
+    return src->mtime <= dest.mtime + 1;
 }
 
 void note_node(
@@ -1003,6 +1007,22 @@ void Queue::set_listener(Listener listener)
 {
     std::lock_guard lock(m_mu);
     m_listener = std::move(listener);
+}
+
+void Queue::report(const Progress& progress)
+{
+    std::lock_guard lock(m_mu);
+    Job job;
+    job.id = 1;
+    job.state = State::Running;
+    job.progress = progress;
+    emit_progress_unlocked(job, false);
+}
+
+std::atomic<bool>& Queue::external_cancel()
+{
+    static std::atomic<bool> flag{false};
+    return flag;
 }
 
 void Queue::emit_unlocked(const Job& job)
@@ -2233,6 +2253,38 @@ void Queue::run_job(std::uint64_t id)
         if (job.state != State::Running)
             break;
 
+        struct DirStamp {
+            std::string src;
+            std::string dest;
+            FileTimes times;
+        };
+        std::vector<DirStamp> dir_stamps;
+        if ((job.op == Op::Copy || job.op == Op::Move)
+            && job.strategy != ConflictStrategy::Append) {
+            for (const auto& node : nodes) {
+                if (!node.is_dir)
+                    continue;
+                const auto captured = capture_times(node.src);
+                if (!captured) {
+                    job.state = State::Failed;
+                    job.error = captured.error().message.empty()
+                        ? "Could not read the source timestamps."
+                        : captured.error().message;
+                    note_node(
+                        job,
+                        NodeStatus::Failed,
+                        node.src,
+                        node.dest,
+                        issue_code(captured.error()));
+                    break;
+                }
+                if (captured->created_ns || captured->modified_ns)
+                    dir_stamps.push_back({node.src, node.dest, *captured});
+            }
+        }
+        if (job.state != State::Running)
+            break;
+
         {
             const auto dest_dir = ensure_dir(job.dest);
             if (!dest_dir) {
@@ -2439,7 +2491,14 @@ void Queue::run_job(std::uint64_t id)
                     continue;
                 }
                 if (decision == ConflictStrategy::IfNewer) {
-                    if (should_skip_if_newer(*dest, dest_stat(node.src))) {
+                    const auto src_info = dest_stat(node.src);
+                    const std::int64_t src_mtime = src_info ? src_info->mtime : 0;
+                    const bool skip = should_skip_if_newer(*dest, src_info);
+                    logger::info(std::string("[sync] if-newer ") + node.src
+                        + " src_s=" + std::to_string(src_mtime)
+                        + " dest_s=" + std::to_string(dest->mtime)
+                        + (skip ? " skip" : " copy"));
+                    if (skip) {
                         job.progress.files_skipped++;
                         note_node(job, NodeStatus::Skipped, node.src, dest_file, Issue::Exists);
                         job.done_src.push_back(node.src);
@@ -2573,6 +2632,24 @@ void Queue::run_job(std::uint64_t id)
                     break;
                 if (!remove_source(job, id, it->src, it->dest, true))
                     break;
+            }
+        }
+        if (job.state == State::Running) {
+            for (auto it = dir_stamps.rbegin(); it != dir_stamps.rend(); ++it) {
+                const auto applied = apply_times(it->dest, it->times);
+                if (!applied) {
+                    job.state = State::Failed;
+                    job.error = applied.error().message.empty()
+                        ? "Could not keep the source timestamps."
+                        : applied.error().message;
+                    note_node(
+                        job,
+                        NodeStatus::Failed,
+                        it->src,
+                        it->dest,
+                        issue_code(applied.error()));
+                    break;
+                }
             }
         }
         if (job.state != State::Running)

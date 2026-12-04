@@ -300,7 +300,7 @@ An unresolved conflict is its own status, not an I/O failure. The JSON report in
 
 Extend `npm run test:vfs-sync`. Old cases keep `TANIT_VFS_PERSIST=0`. New cases use a fresh `--config-dir` and `TANIT_VFS_PERSIST=1`. The planner cases call `reconcile` with observations and do not need a phone, SSH, or a temp tree.
 
-Milestone 1 is `tanit-cli test core reconcile`. It checks the decision table. Milestone 2 stores both observations in `config_dir/vfs/sync-pairs/<pair-id>/archive.bin` and holds `pair.lock`. `sync --two-way` locks the pair, then scans two local folders and copies one-sided changes. A failed scan writes nothing. The same folder, a nested folder, and a junction are refused. `--conflict newer` is refused until the older file is kept. A file that appears on the destination after the scan is left alone. Deletes stay pending. Remote folders are not in this slice.
+Milestone 1 is `tanit-cli test core reconcile`. It checks the decision table. Milestone 2 stores both observations in `config_dir/vfs/sync-pairs/<pair-id>/archive.bin` and holds `pair.lock`. `sync --two-way` locks the pair, then scans two local folders and copies one-sided changes. A failed scan writes nothing. The same folder, a nested folder, a junction, and an archive inside either folder are refused. Finished copies are checkpointed, so a stopped run keeps those archive records. A dry-run does not change the archive bytes. `--conflict newer` is refused until the older file is kept. A file that appears on the destination after the scan is left alone. Deletes stay pending. Remote folders are not in this slice.
 
 One-way behavior stays green: if-newer, rules, leftover `.part`, `--verify`, copy-into-child, junction, empty dest, reget prefix, filtered delete, journal.
 
@@ -336,6 +336,16 @@ Types and processes:
 - [ ] A link is not followed.
 - [ ] A second `tanit-cli` for the same pair blocks on `pair.lock`.
 - [ ] The destination changes between plan and commit: the copy does not replace the unexpected bytes.
+
+## Timestamps on a copy
+
+A copy, move, or sync keeps the source modification time where the destination can store it. Creation time is kept on Windows local files. Access time is left alone. Append leaves the destination modification time as now. The source times are read before the bytes move. If the destination cannot take a time we captured, the copy fails.
+
+The phone store accepts `mtime` as Unix milliseconds on `PUT /v1/vfs/write` and on `POST /v1/vfs/touch`. A local folder sync on the phone sets the same time after each file, and restores each folder's time after its children.
+
+- [ ] SSH upload: `SETSTAT` for the modification time, where the server allows it.
+- [ ] FTP upload: `MFMT` for the modification time. Creation time is not part of FTP.
+- [ ] MTP: the adapter's own timestamp call, when that adapter can write one.
 
 ## Out of scope
 

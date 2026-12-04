@@ -2,8 +2,10 @@
 
 #include "fs/path_sanitizer.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -126,6 +128,10 @@ PairArchive::PairArchive() = default;
 
 PairArchive::~PairArchive()
 {
+    if (locked_) {
+        std::string ignored;
+        journal_.flush(true, ignored);
+    }
     release();
 }
 
@@ -240,6 +246,19 @@ void PairArchive::forget(std::string_view path)
     journal_.remove(path);
 }
 
+bool PairArchive::checkpoint(std::string& err, bool force)
+{
+    if (!locked_) {
+        err = "the pair archive is not open";
+        return false;
+    }
+    if (!journal_.pending())
+        return true;
+    if (!force && !journal_.due(std::chrono::steady_clock::now()))
+        return true;
+    return journal_.flush(true, err);
+}
+
 bool PairArchive::flush(std::string& err)
 {
     if (!locked_) {
@@ -318,6 +337,79 @@ bool pair_archive_self_test(const std::filesystem::path& dir, std::string& err)
             err = "both observations stay on the sorted sides";
             return false;
         }
+    }
+    {
+        const auto file = dir / "vfs" / "sync-pairs" / id / "archive.bin";
+        PairArchive held;
+        if (!held.open(dir, local, phone, err, true))
+            return false;
+        media::fs::JournalState loaded;
+        if (!held.load(loaded, err))
+            return false;
+        media::fs::JournalSide side;
+        side.size_known = true;
+        side.size = 1;
+        side.mtime_known = true;
+        side.mtime = 1;
+        side.kind = 0;
+        held.record("checkpoint.txt", side, side);
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));
+        if (!held.checkpoint(err, false))
+            return false;
+        auto stored = [&](const std::string& path, bool& present) {
+            media::fs::Journal reader;
+            reader.open(file, id, 1);
+            media::fs::JournalState state;
+            if (!reader.load(state, err, false) || state.corrupt) {
+                if (err.empty())
+                    err = "the checkpoint could not be read";
+                return false;
+            }
+            present = state.entries.find(path) != state.entries.end();
+            return true;
+        };
+        bool present = false;
+        if (!stored("checkpoint.txt", present))
+            return false;
+        if (!present) {
+            err = "a checkpoint was not on disk";
+            return false;
+        }
+        held.record("later.txt", side, side);
+        if (!stored("later.txt", present))
+            return false;
+        if (present) {
+            err = "a record was stored before its checkpoint";
+            return false;
+        }
+        if (!held.checkpoint(err, true))
+            return false;
+        if (!stored("later.txt", present))
+            return false;
+        if (!present) {
+            err = "a forced checkpoint missed a record";
+            return false;
+        }
+#if defined(_WIN32)
+        if (!SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY)) {
+            err = "the archive could not be made read-only";
+            return false;
+        }
+        held.record("full.txt", side, side);
+        const bool wrote = held.checkpoint(err, true);
+        SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (wrote) {
+            err = "a read-only archive accepted a record";
+            return false;
+        }
+        err.clear();
+        if (!stored("full.txt", present))
+            return false;
+        if (present) {
+            err = "a failed checkpoint left a record on disk";
+            return false;
+        }
+#endif
     }
     {
         const auto file = dir / "vfs" / "sync-pairs" / id / "archive.bin";

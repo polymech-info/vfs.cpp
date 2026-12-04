@@ -1532,7 +1532,7 @@ NodeResult Store::write_stream(const Caller& caller, std::string_view mount, std
         result.error = Error::make("EIO", ec.message());
         return result;
     }
-    auto parent = NativeDir::open_parent(resolved.mount.root, resolved.rel, true, err);
+    auto parent = NativeDir::open_parent(resolved.mount.root, resolved.rel, true, err, true);
     if (err || !parent) {
         result.error = std::move(err);
         return result;
@@ -1626,7 +1626,7 @@ NodeResult Store::touch(const Caller& caller, std::string_view mount, std::strin
         result.error = Error::make("EIO", ec.message());
         return result;
     }
-    auto parent = NativeDir::open_parent(resolved.mount.root, resolved.rel, true, err);
+    auto parent = NativeDir::open_parent(resolved.mount.root, resolved.rel, true, err, true);
     if (err || !parent) {
         result.error = std::move(err);
         return result;
@@ -1673,6 +1673,56 @@ NodeResult Store::touch(const Caller& caller, std::string_view mount, std::strin
         result.node.type = "file";
         result.node.mime = mime_for(result.node.name, false);
         note_listing_changed(resolved.mount.root / resolved.rel);
+    }
+    return result;
+}
+
+NodeResult Store::set_mtime(const Caller& caller, std::string_view mount, std::string_view subpath,
+                            std::int64_t unix_ms, const OperationContext& ctx) const
+{
+    NodeResult result;
+    if (unix_ms <= 0) {
+        result.error = Error::make("EINVAL", "mtime is required");
+        return result;
+    }
+    if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
+        result.error = stop_error(stop);
+        return result;
+    }
+    Error err;
+    const auto clean = sanitize_subpath(subpath, err);
+    if (err) {
+        result.error = err;
+        return result;
+    }
+    const auto written = sanitize_write_path(clean, false);
+    auto resolved = resolve(caller, mount, written, true, err);
+    if (err) {
+        result.error = std::move(err);
+        return result;
+    }
+    if (resolved.rel.empty()) {
+        result.error = Error::make("EPERM", "cannot set a time on the shared-folder root");
+        return result;
+    }
+    if (path_excluded(resolved.rel)) {
+        result.error = Error::make("EACCES", "Forbidden");
+        return result;
+    }
+    auto parent = NativeDir::open_parent(resolved.mount.root, resolved.rel, false, err);
+    if (err || !parent) {
+        result.error = err ? std::move(err) : Error::make("ENOENT", "path is missing");
+        return result;
+    }
+    if (const auto stamped = parent.set_mtime(NativeDir::leaf_name(resolved.rel), unix_ms)) {
+        result.error = stamped;
+        return result;
+    }
+    Error meta_err;
+    auto abs = jail(resolved.mount.root, resolved.rel, meta_err);
+    if (!meta_err) {
+        result.node = make_node(resolved.virtual_rel, abs);
+        note_listing_changed(abs);
     }
     return result;
 }
@@ -1885,7 +1935,7 @@ NodeResult Store::relocate(const Caller& caller, std::string_view from_mount, st
         result.error = std::move(err);
         return result;
     }
-    auto dst_parent = NativeDir::open_parent(dst.mount.root, dst.rel, true, err);
+    auto dst_parent = NativeDir::open_parent(dst.mount.root, dst.rel, true, err, true);
     if (err || !dst_parent) {
         result.error = std::move(err);
         return result;

@@ -62,10 +62,11 @@ public:
     static NativeDir open_root(const std::filesystem::path& root, Error& err);
     /// Walk every component of @p rel except the leaf. When @p create_parents
     /// is set, missing intermediate directories are created (nofollow).
-    /// @p mutate requests create and delete rights on each directory. A read
-    /// leaves it false so a folder that can be listed can still be opened.
+    /// @p mutate requests the right to add children. Delete and rename are
+    /// requested on the child, not on the share root. A read leaves it false
+    /// so a folder that can be listed can still be opened.
     static NativeDir open_parent(const std::filesystem::path& root, std::string_view rel,
-                                 bool create_parents, Error& err, bool mutate = true);
+                                 bool create_parents, Error& err, bool mutate = false);
     static std::string leaf_name(std::string_view rel);
 
     /// Create @p name as a directory; ok if it already exists as a real dir.
@@ -80,6 +81,8 @@ public:
     NativeFile open_file_read(std::string_view name, Error& err);
     /// Bump mtime on an existing real file or directory; rejects symlinks.
     Error bump_mtime(std::string_view name);
+    /// Set mtime to Unix milliseconds. Does not create the entry. Rejects symlinks.
+    Error set_mtime(std::string_view name, std::int64_t unix_ms);
     /// Stage @p bytes into a temp child, then rename over @p name (atomic replace).
     /// @p still_ok is polled during the write; empty means no live check.
     Error replace_file(std::string_view name, std::string_view bytes,

@@ -40,6 +40,12 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/attr.h>
+#endif
+#ifndef UTIME_OMIT
+#define UTIME_OMIT ((1l << 30) - 2l)
+#endif
 #endif
 #if defined(_WIN32)
 #include <windows.h>
@@ -787,6 +793,19 @@ Result<void> commit_local_file(TempFile& part, const fs::path& dest, bool allow_
         }
         if (errno == EEXIST)
             return failure(Issue::Exists, "The destination appeared during the copy.");
+        // Android denies link() for an untrusted app's own files. rename() is
+        // allowed in the same directory and still refuses to clobber a file
+        // that appeared after the check.
+        if (errno == EPERM || errno == EACCES) {
+            std::error_code exists_ec;
+            if (fs::exists(dest, exists_ec) && !exists_ec)
+                return failure(Issue::Exists, "The destination appeared during the copy.");
+            fs::rename(part.path(), dest, ec);
+            if (!ec) {
+                part.keep();
+                return {};
+            }
+        }
         part.keep();
         return failure(Issue::Failed, "Could not commit the destination.");
     }
@@ -1702,6 +1721,233 @@ struct Attempt {
     }
 };
 
+namespace {
+
+constexpr std::int64_t k_ns_per_sec = 1'000'000'000LL;
+
+#if defined(_WIN32)
+constexpr std::uint64_t k_unix_epoch_filetime = 116444736000000000ULL;
+
+std::int64_t filetime_to_unix_ns(const FILETIME& ft)
+{
+    const std::uint64_t ticks =
+        (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return (static_cast<std::int64_t>(ticks) - static_cast<std::int64_t>(k_unix_epoch_filetime)) * 100;
+}
+
+FILETIME unix_ns_to_filetime(std::int64_t unix_ns)
+{
+    const std::uint64_t ticks = static_cast<std::uint64_t>(unix_ns / 100)
+        + k_unix_epoch_filetime;
+    FILETIME ft{};
+    ft.dwLowDateTime = static_cast<DWORD>(ticks);
+    ft.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+    return ft;
+}
+
+struct AttrHandle {
+    HANDLE value = INVALID_HANDLE_VALUE;
+    AttrHandle() = default;
+    AttrHandle(const AttrHandle&) = delete;
+    AttrHandle& operator=(const AttrHandle&) = delete;
+    AttrHandle(AttrHandle&& other) noexcept
+        : value(other.value)
+    {
+        other.value = INVALID_HANDLE_VALUE;
+    }
+    AttrHandle& operator=(AttrHandle&& other) noexcept
+    {
+        if (this != &other) {
+            if (value != INVALID_HANDLE_VALUE)
+                CloseHandle(value);
+            value = other.value;
+            other.value = INVALID_HANDLE_VALUE;
+        }
+        return *this;
+    }
+    ~AttrHandle()
+    {
+        if (value != INVALID_HANDLE_VALUE)
+            CloseHandle(value);
+    }
+};
+
+AttrHandle open_attributes(const fs::path& path, DWORD access)
+{
+    AttrHandle handle;
+    handle.value = CreateFileW(
+        path.c_str(),
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    return handle;
+}
+
+Error time_error(const char* what)
+{
+    const auto ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    return failure(from_ec(ec), std::string(what) + ": " + ec.message());
+}
+#else
+Error time_error(const char* what)
+{
+    const auto ec = std::error_code(errno, std::generic_category());
+    return failure(from_ec(ec), std::string(what) + ": " + ec.message());
+}
+#endif
+
+Result<FileTimes> capture_local_times(const fs::path& path)
+{
+#if defined(_WIN32)
+    AttrHandle handle = open_attributes(path, FILE_READ_ATTRIBUTES);
+    if (handle.value == INVALID_HANDLE_VALUE)
+        return time_error("Could not read the source timestamps");
+    FILETIME created{};
+    FILETIME modified{};
+    if (!GetFileTime(handle.value, &created, nullptr, &modified))
+        return time_error("Could not read the source timestamps");
+    FileTimes times;
+    times.created_ns = filetime_to_unix_ns(created);
+    times.modified_ns = filetime_to_unix_ns(modified);
+    return times;
+#else
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0)
+        return time_error("Could not read the source timestamps");
+    FileTimes times;
+#if defined(__APPLE__)
+    times.created_ns = static_cast<std::int64_t>(st.st_birthtimespec.tv_sec) * k_ns_per_sec
+        + static_cast<std::int64_t>(st.st_birthtimespec.tv_nsec);
+    times.modified_ns = static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * k_ns_per_sec
+        + static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+#elif defined(__linux__)
+    times.modified_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * k_ns_per_sec
+        + static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+#else
+    times.modified_ns = static_cast<std::int64_t>(st.st_mtime) * k_ns_per_sec;
+#endif
+    return times;
+#endif
+}
+
+Result<void> apply_local_times(const fs::path& path, const FileTimes& times)
+{
+    if (times.modified_ns && *times.modified_ns < 0)
+        return failure(Issue::Failed, "Could not keep the source timestamps.");
+    if (times.created_ns && *times.created_ns < 0)
+        return failure(Issue::Failed, "Could not keep the source timestamps.");
+#if defined(_WIN32)
+    AttrHandle handle = open_attributes(path, FILE_WRITE_ATTRIBUTES);
+    if (handle.value == INVALID_HANDLE_VALUE)
+        return time_error("Could not keep the source timestamps");
+    FILETIME created{};
+    FILETIME modified{};
+    const FILETIME* created_ptr = nullptr;
+    const FILETIME* modified_ptr = nullptr;
+    if (times.created_ns) {
+        created = unix_ns_to_filetime(*times.created_ns);
+        created_ptr = &created;
+    }
+    if (times.modified_ns) {
+        modified = unix_ns_to_filetime(*times.modified_ns);
+        modified_ptr = &modified;
+    }
+    if (!SetFileTime(handle.value, created_ptr, nullptr, modified_ptr))
+        return time_error("Could not keep the source timestamps");
+    return {};
+#else
+    if (times.modified_ns) {
+        struct timespec spec[2] {};
+        spec[0].tv_nsec = UTIME_OMIT;
+        spec[1].tv_sec = static_cast<time_t>(*times.modified_ns / k_ns_per_sec);
+        spec[1].tv_nsec = static_cast<long>(*times.modified_ns % k_ns_per_sec);
+        if (::utimensat(AT_FDCWD, path.c_str(), spec, 0) != 0)
+            return time_error("Could not keep the source timestamps");
+    }
+#if defined(__APPLE__)
+    if (times.created_ns) {
+        struct timespec birth {};
+        birth.tv_sec = static_cast<time_t>(*times.created_ns / k_ns_per_sec);
+        birth.tv_nsec = static_cast<long>(*times.created_ns % k_ns_per_sec);
+        struct attrlist attr {};
+        attr.bitmapcount = ATTR_BIT_MAP_COUNT;
+        attr.commonattr = ATTR_CMN_CRTIME;
+        if (::setattrlist(path.c_str(), &attr, &birth, sizeof(birth), 0) != 0)
+            return time_error("Could not keep the source timestamps");
+    }
+#endif
+    return {};
+#endif
+}
+
+} // namespace
+
+Result<FileTimes> capture_times(std::string_view src)
+{
+    if (classify(src) == Kind::None)
+        return capture_local_times(media::path::path_from_utf8(std::string(src)));
+    const auto info = dest_stat(src);
+    if (!info)
+        return info.error();
+    FileTimes times;
+    // Seconds since the Unix epoch. A millisecond value would land centuries ahead.
+    if (info->mtime > 0 && info->mtime <= 100'000'000'000LL)
+        times.modified_ns = info->mtime * k_ns_per_sec;
+    return times;
+}
+
+Result<void> apply_times(std::string_view dest, const FileTimes& times)
+{
+    if (!times.created_ns && !times.modified_ns)
+        return {};
+    if (classify(dest) == Kind::None)
+        return apply_local_times(media::path::path_from_utf8(std::string(dest)), times);
+    if (classify(dest) != Kind::Vfs || !times.modified_ns)
+        return {};
+    VfsBrowse browse;
+    if (!parse_vfs_browse(dest, browse) || !pm::vfs::phone::client_authority(browse.mount))
+        return {};
+    const auto ms = *times.modified_ns / 1'000'000LL;
+    if (ms <= 0)
+        return {};
+    const auto stamped = pm::vfs::phone::set_mtime(browse.mount, browse.path, ms);
+    if (stamped.ok)
+        return {};
+    return failure(
+        Issue::Failed,
+        stamped.err.empty() ? "Could not keep the source timestamps." : stamped.err);
+}
+
+namespace {
+
+Result<FileTimes> capture_for_local_dest(
+    std::string_view src,
+    Kind dest_kind,
+    CopyWriteMode mode)
+{
+    if (mode == CopyWriteMode::Append || dest_kind != Kind::None)
+        return FileTimes{};
+    return capture_times(src);
+}
+
+bool kept_times(Attempt& out, std::string_view dest, const FileTimes& times)
+{
+    const auto applied = apply_times(dest, times);
+    if (applied)
+        return true;
+    out.ok = false;
+    out.err = applied.error().message.empty()
+        ? "Could not keep the source timestamps."
+        : applied.error().message;
+    out.issue = issue_code(applied.error());
+    return false;
+}
+
+} // namespace
+
 void adopt(Attempt& out, const Result<Receipt>& result)
 {
     if (!result) {
@@ -1779,6 +2025,19 @@ void adopt(Attempt& out, const Result<Receipt>& result)
                 return out;
             }
         }
+    }
+
+    FileTimes source_times;
+    if (mode != CopyWriteMode::Append) {
+        const auto captured = capture_times(media::path::path_to_utf8(from));
+        if (!captured) {
+            out.err = captured.error().message.empty()
+                ? "Could not read the source timestamps."
+                : captured.error().message;
+            out.issue = issue_code(captured.error());
+            return out;
+        }
+        source_times = *captured;
     }
 
     if (mode == CopyWriteMode::Replace) {
@@ -1867,6 +2126,8 @@ void adopt(Attempt& out, const Result<Receipt>& result)
         }
         out.ok = true;
         out.bytes = src_size;
+        if (!kept_times(out, media::path::path_to_utf8(to), source_times))
+            return out;
         return out;
     }
 
@@ -2058,6 +2319,9 @@ void adopt(Attempt& out, const Result<Receipt>& result)
     }
     out.ok = true;
     out.bytes = done;
+    if (mode != CopyWriteMode::Append
+        && !kept_times(out, media::path::path_to_utf8(to), source_times))
+        return out;
     return out;
 }
 
@@ -2142,7 +2406,20 @@ Attempt deliver_local_to_vfs(
         out.err = "Cancelled";
         return out;
     }
-    if (pm::node::is_device_mount(dest.mount)) {
+    if (pm::vfs::phone::client_authority(dest.mount)) {
+        std::int64_t mtime_ms = 0;
+        if (write_mode != CopyWriteMode::Append) {
+            const auto captured = capture_times(media::path::path_to_utf8(local));
+            if (!captured) {
+                out.err = captured.error().message.empty()
+                    ? "Could not read the source timestamps."
+                    : captured.error().message;
+                out.issue = issue_code(captured.error());
+                return out;
+            }
+            if (captured->modified_ns && *captured->modified_ns > 0)
+                mtime_ms = *captured->modified_ns / 1'000'000LL;
+        }
         const auto put = pm::vfs::phone::write_file(
             dest.mount,
             dest.path,
@@ -2151,7 +2428,8 @@ Attempt deliver_local_to_vfs(
                 if (on_progress)
                     on_progress(have, total);
             },
-            cancel);
+            cancel,
+            mtime_ms);
         out.ok = put.ok;
         out.err = put.err;
         if (!put.ok) {
@@ -2366,10 +2644,20 @@ Result<Receipt> copy_file(
             return out.finish();
         }
         if (dest_kind == Kind::None) {
+            const auto times = capture_for_local_dest(src, dest_kind, write_mode);
+            if (!times) {
+                out.err = times.error().message.empty()
+                    ? "Could not read the source timestamps."
+                    : times.error().message;
+                out.issue = issue_code(times.error());
+                return out.finish();
+            }
             const auto got = ssh::Client::instance().get_to_path(
                 source, dest_file, on_progress, cancel);
             adopt(out, from_ssh_op(got));
             if (out.ok) {
+                if (!kept_times(out, dest_file, *times))
+                    return out.finish();
                 std::error_code ec;
                 const auto sz = fs::file_size(media::path::path_from_utf8(std::string(dest_file)), ec);
                 if (ec) {
@@ -2493,6 +2781,14 @@ Result<Receipt> copy_file(
                 out.issue = Issue::PathInvalid;
                 return out.finish();
             }
+            const auto times = capture_for_local_dest(src, dest_kind, write_mode);
+            if (!times) {
+                out.err = times.error().message.empty()
+                    ? "Could not read the source timestamps."
+                    : times.error().message;
+                out.issue = issue_code(times.error());
+                return out.finish();
+            }
             GetOptions options;
             options.overwrite = write_mode != CopyWriteMode::Create;
             options.skip_existing = false;
@@ -2508,6 +2804,8 @@ Result<Receipt> copy_file(
                     out.cancelled = true;
                 else if (got.http)
                     out.issue = from_http(got.http);
+            } else if (!kept_times(out, dest_file, *times)) {
+                return out.finish();
             }
             return out.finish();
         }
@@ -2598,10 +2896,20 @@ Result<Receipt> copy_file(
             return out.finish();
         }
         if (dest_kind == Kind::None) {
+            const auto times = capture_for_local_dest(src, dest_kind, write_mode);
+            if (!times) {
+                out.err = times.error().message.empty()
+                    ? "Could not read the source timestamps."
+                    : times.error().message;
+                out.issue = issue_code(times.error());
+                return out.finish();
+            }
             const auto got = ftp::Client::instance().get_to_path(
                 source, dest_file, on_progress, cancel);
             adopt(out, from_ftp_op(got));
             if (out.ok) {
+                if (!kept_times(out, dest_file, *times))
+                    return out.finish();
                 std::error_code ec;
                 const auto sz = fs::file_size(media::path::path_from_utf8(std::string(dest_file)), ec);
                 if (ec) {
@@ -2794,7 +3102,7 @@ Result<Receipt> rename_uri(std::string_view src, std::string_view dest)
             return failure(Issue::PathInvalid, "Invalid vfs:// path.");
         if (from.mount != to.mount)
             return failure(Issue::PathInvalid, "Rename must stay on the same mount.");
-        if (pm::node::is_device_mount(from.mount)) {
+        if (pm::vfs::phone::client_authority(from.mount)) {
             ensure_panel_backends();
             auto moved = from_vfs_op(default_runtime().relocate(src, dest));
             if (!moved)

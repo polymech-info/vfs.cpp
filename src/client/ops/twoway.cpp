@@ -3,15 +3,19 @@
 #include "fs/path_sanitizer.hpp"
 #include "settings/settings_store.hpp"
 #include <pm/vfs/ops/copy.hpp>
+#include <pm/vfs/ops/queue.hpp>
 #include <pm/vfs/ops/result.hpp>
 #include <pm/vfs/ops/pair_archive.hpp>
 #include <pm/vfs/ops/reconcile.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <exception>
 #include <fstream>
+#include <thread>
 #include <map>
 #include <nlohmann/json.hpp>
 #if defined(_WIN32)
@@ -19,6 +23,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace pm::vfs::ops {
@@ -162,35 +168,57 @@ bool observe_file(const std::filesystem::path& path, const std::filesystem::file
     return true;
 }
 
+std::filesystem::path path_identity(const std::filesystem::path& path)
+{
+    std::error_code ec;
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
+    if (!ec)
+        return canon;
+    std::error_code abs_ec;
+    std::filesystem::path abs = std::filesystem::absolute(path, abs_ec);
+    if (abs_ec)
+        abs = path;
+    return abs.lexically_normal();
+}
+
+bool directory_contains(const std::filesystem::path& parent, const std::filesystem::path& child)
+{
+    const std::filesystem::path a = path_identity(parent);
+    const std::filesystem::path b = path_identity(child);
+    if (a == b)
+        return true;
+    const std::filesystem::path rel = b.lexically_relative(a);
+    const std::string text = rel.generic_string();
+    return !text.empty() && text != "." && text != ".." && text.rfind("../", 0) != 0;
+}
+
 bool roots_overlap(const std::filesystem::path& left, const std::filesystem::path& right, std::string& err)
 {
-    const auto identity = [](const std::filesystem::path& path) {
-        std::error_code ec;
-        const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
-        if (!ec)
-            return canon;
-        std::error_code abs_ec;
-        std::filesystem::path abs = std::filesystem::absolute(path, abs_ec);
-        if (abs_ec)
-            abs = path;
-        return abs.lexically_normal();
-    };
-    const std::filesystem::path a = identity(left);
-    const std::filesystem::path b = identity(right);
-    if (a == b) {
+    if (path_identity(left) == path_identity(right)) {
         err = "the folders are the same";
         return true;
     }
-    const auto inside = [](const std::filesystem::path& parent, const std::filesystem::path& child) {
-        const std::filesystem::path rel = child.lexically_relative(parent);
-        const std::string text = rel.generic_string();
-        return !text.empty() && text != "." && text != ".." && text.rfind("../", 0) != 0;
-    };
-    if (inside(a, b) || inside(b, a)) {
+    if (directory_contains(left, right) || directory_contains(right, left)) {
         err = "one folder is inside the other";
         return true;
     }
     return false;
+}
+
+int checkpoint_stop_after()
+{
+    const char* text = std::getenv("TANIT_VFS_SYNC_STOP_AFTER");
+    if (text == nullptr || *text == '\0')
+        return 0;
+    int value = 0;
+    for (const char* cursor = text; *cursor != '\0'; ++cursor) {
+        if (*cursor < '0' || *cursor > '9')
+            return 0;
+        value = value * 10 + (*cursor - '0');
+        if (value > 100000)
+            return 0;
+    }
+    return value;
 }
 
 bool crosses_link(const std::filesystem::path& root, const std::filesystem::path& dest)
@@ -211,7 +239,22 @@ bool crosses_link(const std::filesystem::path& root, const std::filesystem::path
     return false;
 }
 
-bool scan_tree(const std::filesystem::path& root, const FilterSpec& filter, Tree& out, std::string& err)
+void publish_progress(bool collecting, std::uint64_t seen, std::uint64_t done,
+                      std::uint64_t skipped, std::uint64_t total, const std::filesystem::path& path)
+{
+    Progress progress;
+    progress.collecting = collecting;
+    progress.files_seen = seen;
+    progress.files_done = done;
+    progress.files_skipped = skipped;
+    progress.files_total = total;
+    progress.current_path = to_generic(path);
+    progress.file_name = to_generic(path.filename());
+    Queue::instance().report(progress);
+}
+
+bool scan_tree(const std::filesystem::path& root, const FilterSpec& filter, Tree& out,
+               std::uint64_t& seen, std::string& err)
 {
     const auto walk = [&](auto&& self, const std::filesystem::path& dir, int depth) -> bool {
         if (depth > 64) {
@@ -226,6 +269,10 @@ bool scan_tree(const std::filesystem::path& root, const FilterSpec& filter, Tree
         }
         const std::filesystem::directory_iterator end;
         while (it != end) {
+            if (Queue::external_cancel().load()) {
+                err = "stopped";
+                return false;
+            }
             const auto path = it->path();
             const auto status = it->symlink_status(ec);
             if (ec) {
@@ -256,6 +303,8 @@ bool scan_tree(const std::filesystem::path& root, const FilterSpec& filter, Tree
                 } else if (directory && filter_choice(rel, true, filter).descend) {
                     descend = true;
                 }
+                ++seen;
+                publish_progress(true, seen, 0, 0, 0, path);
             }
             if (descend && !self(self, path, depth + 1))
                 return false;
@@ -341,6 +390,43 @@ bool same_bytes(const std::filesystem::path& left, const std::filesystem::path& 
     }
 }
 
+bool hold_for_test(const char* phase, const std::string& pair_id, std::string& err)
+{
+    const char* hold = std::getenv("TANIT_VFS_SYNC_HOLD");
+    if (hold == nullptr || std::string(hold) != phase)
+        return true;
+    const char* release = std::getenv("TANIT_VFS_SYNC_RELEASE");
+    const char* note = std::getenv("TANIT_VFS_SYNC_HOLD_FILE");
+    if (release == nullptr || *release == '\0' || note == nullptr || *note == '\0') {
+        err = "the test hold is missing its files";
+        return false;
+    }
+#if defined(_WIN32)
+    const auto pid = static_cast<std::uint64_t>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<std::uint64_t>(::getpid());
+#endif
+    const auto note_path = media::path::path_from_utf8(note);
+    {
+        std::ofstream out(note_path, std::ios::binary | std::ios::trunc);
+        out << nlohmann::json{{"phase", phase}, {"pairId", pair_id}, {"pid", pid}}.dump();
+        if (!out) {
+            err = "the test hold could not be announced";
+            return false;
+        }
+    }
+    const auto release_path = media::path::path_from_utf8(release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::error_code ec;
+        if (std::filesystem::exists(release_path, ec))
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    err = "the test hold was not released";
+    return false;
+}
+
 } // namespace
 
 TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
@@ -377,6 +463,10 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         out.err = ex.what();
         return out;
     }
+    if (directory_contains(root_a, config_dir) || directory_contains(root_b, config_dir)) {
+        out.err = "the archive sits inside a synced folder";
+        return out;
+    }
     media::fs::JournalState baseline;
     const auto archive_file = config_dir / "vfs" / "sync-pairs" / out.pair_id / "archive.bin";
     PairArchive archive;
@@ -397,7 +487,11 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
 
     Tree side_a;
     Tree side_b;
-    if (!scan_tree(root_a, req.filter, side_a, out.err) || !scan_tree(root_b, req.filter, side_b, out.err))
+    std::uint64_t seen = 0;
+    if (!scan_tree(root_a, req.filter, side_a, seen, out.err)
+        || !scan_tree(root_b, req.filter, side_b, seen, out.err))
+        return out;
+    if (!hold_for_test("after_scan", out.pair_id, out.err))
         return out;
 
     SyncPolicy policy;
@@ -455,7 +549,34 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
             && previous != nullptr;
     }
 
+    std::uint64_t copy_total = 0;
+    for (const auto& [rel, item] : plan) {
+        (void)rel;
+        if (item.decision.action == Action::CopyToA || item.decision.action == Action::CopyToB)
+            ++copy_total;
+    }
+    std::uint64_t copied_n = 0;
+    std::uint64_t skipped_n = 0;
+    publish_progress(false, seen, 0, 0, copy_total, root_b);
+
+    const int stop_after = dry_run ? 0 : checkpoint_stop_after();
+    int since_checkpoint = 0;
+    auto persist = [&](std::string& err) {
+        if (dry_run)
+            return true;
+        ++since_checkpoint;
+        const bool force = since_checkpoint >= 8;
+        if (!archive.checkpoint(err, force))
+            return false;
+        if (force)
+            since_checkpoint = 0;
+        return true;
+    };
     for (auto& [rel, item] : plan) {
+        if (Queue::external_cancel().load()) {
+            out.err = "stopped";
+            return out;
+        }
         switch (item.decision.action) {
         case Action::None:
             ++out.unchanged;
@@ -470,10 +591,22 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         case Action::Forget:
             if (!dry_run)
                 archive.forget(rel);
+            if (!persist(out.err)) {
+                ++out.failed;
+                if (out.err.empty())
+                    out.err = "the folders changed and the archive was not saved";
+                return out;
+            }
             break;
         case Action::Record:
             if (!dry_run)
                 archive.record(rel, to_side(item.a), to_side(item.b));
+            if (!persist(out.err)) {
+                ++out.failed;
+                if (out.err.empty())
+                    out.err = "the folders changed and the archive was not saved";
+                return out;
+            }
             ++out.recorded;
             break;
         case Action::CopyToA:
@@ -538,17 +671,30 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
                     break;
                 }
             } else {
+                publish_progress(false, seen, copied_n, skipped_n, copy_total, source->path);
                 const auto copied = copy_file(
                     media::path::path_to_utf8(source->path),
                     media::path::path_to_utf8(dest),
-                    {},
-                    {},
+                    [&](std::uint64_t have, std::uint64_t total_bytes) {
+                        Progress progress;
+                        progress.files_seen = seen;
+                        progress.files_done = copied_n;
+                        progress.files_skipped = skipped_n;
+                        progress.files_total = copy_total;
+                        progress.file_bytes = have;
+                        progress.file_bytes_total = total_bytes;
+                        progress.current_path = to_generic(source->path);
+                        progress.file_name = to_generic(source->path.filename());
+                        Queue::instance().report(progress);
+                    },
+                    [] { return Queue::external_cancel().load(); },
                     dest_was_absent ? CopyWriteMode::Create : CopyWriteMode::Replace,
                     req.policy.verify_dest);
                 if (!copied) {
-                    if (issue_code(copied.error()) == Issue::Exists)
+                    if (issue_code(copied.error()) == Issue::Exists) {
                         ++out.conflicts;
-                    else {
+                        ++skipped_n;
+                    } else {
                         ++out.failed;
                         out.err = copied.error().message.empty() ? "the copy failed" : copied.error().message;
                     }
@@ -577,10 +723,30 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
                 }
             }
             archive.record(rel, to_side(now_a), to_side(now_b));
+            if (!persist(out.err)) {
+                ++out.failed;
+                if (out.err.empty())
+                    out.err = "the folders changed and the archive was not saved";
+                return out;
+            }
             if (to_b)
                 ++out.copied_a_to_b;
             else
                 ++out.copied_b_to_a;
+            ++copied_n;
+            publish_progress(false, seen, copied_n, skipped_n, copy_total, dest);
+            if (stop_after > 0 && out.copied_a_to_b + out.copied_b_to_a >= stop_after) {
+                if (!archive.checkpoint(out.err, true)) {
+                    ++out.failed;
+                    out.archive_saved = false;
+                    if (out.err.empty())
+                        out.err = "the folders changed and the archive was not saved";
+                    return out;
+                }
+                out.archive_saved = true;
+                out.err = "stopped after a checkpoint";
+                return out;
+            }
             break;
         }
         case Action::DeleteA:
@@ -589,6 +755,9 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
             break;
         }
     }
+
+    if (!hold_for_test("before_archive_flush", out.pair_id, out.err))
+        return out;
 
     if (!dry_run) {
         std::string flush_err;

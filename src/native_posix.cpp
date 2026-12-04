@@ -8,6 +8,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef UTIME_OMIT
+#define UTIME_OMIT ((1l << 30) - 2l)
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -382,6 +385,28 @@ Error NativeDir::bump_mtime(std::string_view name)
     if (S_ISLNK(st.st_mode))
         return Error::make("ELOOP", "symbolic links are not allowed");
     if (::utimensat(fd_, std::string(name).c_str(), nullptr, AT_SYMLINK_NOFOLLOW) != 0)
+        return map_errno(errno);
+    return Error::ok();
+}
+
+Error NativeDir::set_mtime(std::string_view name, std::int64_t unix_ms)
+{
+    if (fd_ < 0)
+        return Error::make("EIO", "directory is closed");
+    if (unix_ms <= 0)
+        return Error::make("EINVAL", "mtime is required");
+    if (bad_name(name))
+        return Error::make("EACCES", "path traversal");
+    struct stat st {};
+    if (::fstatat(fd_, std::string(name).c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return map_errno(errno);
+    if (S_ISLNK(st.st_mode))
+        return Error::make("ELOOP", "symbolic links are not allowed");
+    struct timespec spec[2] {};
+    spec[0].tv_nsec = UTIME_OMIT;
+    spec[1].tv_sec = static_cast<time_t>(unix_ms / 1000);
+    spec[1].tv_nsec = static_cast<long>((unix_ms % 1000) * 1000000L);
+    if (::utimensat(fd_, std::string(name).c_str(), spec, AT_SYMLINK_NOFOLLOW) != 0)
         return map_errno(errno);
     return Error::ok();
 }

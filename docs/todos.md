@@ -44,7 +44,8 @@ Create-only is atomic for local files. Everywhere else it is a stat, then a writ
 
 ## Not this slice
 
-- [ ] Two-way conflict copies and deletes. `sync --two-way` locks the pair, then scans two local folders, copies one-sided changes, and keeps the pair archive. The same folder, a nested folder, a junction, and `--conflict newer` are refused. A destination that appears after the scan is not overwritten. Still to do: keeping the older file, `--delete` / `--max-delete`, and folders that are not local. Spec: `docs/sync.md`. `sync` without `--two-way` stays one-way.
+- [ ] Two-way conflict copies and deletes. `sync --two-way` locks the pair, then scans two local folders, copies one-sided changes, and checkpoints the pair archive. The same folder, a nested folder, a junction, an archive inside either folder, and `--conflict newer` are refused. A dry-run leaves the archive bytes unchanged. A destination that appears after the scan is not overwritten. Still to do: keeping the older file, `--delete` / `--max-delete`, and folders that are not local. Spec: `docs/sync.md`. `sync` without `--two-way` stays one-way.
+- [ ] Overlapping roots across two different pairs. The pair lock covers one pair. `npm run test:vfs-concurrency` holds a run with `TANIT_VFS_SYNC_HOLD`, finds it through `run-ipc list`, and covers the same pair, a forced kill, and a destination that appears after the scan.
 - [ ] Android include/exclude rule UI.
 - [ ] Mandatory content hashes. `--verify` remains the opt-in byte compare. Remote success is backend success plus the size check when the size is known.
 - [ ] Splitting `copy.cpp` into the file layout in `docs/cpp-style.md`. The ops API now returns `Result`, stats return `FileObservation`, and exclusive temps are `TempFile`. The long copy paths still accumulate an `Attempt` and finish into `Result`.

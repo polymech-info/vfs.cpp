@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -107,6 +108,19 @@ enum class CopyWriteMode {
     /// Seek source to dest.size and continue writing (MC Reget).
     Reget,
 };
+
+/// Source times taken before a transfer. Access time is not kept.
+/// Append leaves the destination modification time as now.
+struct FileTimes {
+    std::optional<std::int64_t> created_ns;
+    std::optional<std::int64_t> modified_ns;
+};
+
+/// Read creation and modification times where the source reports them.
+[[nodiscard]] Result<FileTimes> capture_times(std::string_view src);
+/// Write @p times onto a local destination. A remote destination is left unchanged.
+/// Fails when a local destination cannot take a time we captured.
+[[nodiscard]] Result<void> apply_times(std::string_view dest, const FileTimes& times);
 
 [[nodiscard]] Result<Receipt> copy_file(
     std::string_view src,

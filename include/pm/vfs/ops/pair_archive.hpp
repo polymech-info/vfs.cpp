@@ -53,6 +53,9 @@ public:
     void record(std::string_view path, const media::fs::JournalSide& left, const media::fs::JournalSide& right);
     void forget(std::string_view path);
 
+    /// Write pending records when the journal batch is due. `force` writes them now.
+    bool checkpoint(std::string& err, bool force = false);
+
     bool flush(std::string& err);
 
 private:

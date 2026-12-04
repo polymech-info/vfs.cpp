@@ -2,6 +2,7 @@
 
 #include <pm/vfs/ops/job.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -42,6 +43,12 @@ public:
     [[nodiscard]] std::vector<Job> snapshot_batch(std::uint64_t batch) const;
 
     void set_listener(Listener listener);
+    /// Two-way sync copies outside a queue row. Hosts listening for [Progress]
+    /// still receive it. Throttled the same way as a running job.
+    void report(const Progress& progress);
+    /// Set by a host that must stop a two-way scan. The queue's own cancel
+    /// still stops a one-way batch.
+    [[nodiscard]] static std::atomic<bool>& external_cancel();
 
 private:
     Queue();

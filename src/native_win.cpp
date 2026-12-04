@@ -170,29 +170,37 @@ Error map_status(NTSTATUS st)
     return Error::make("EIO", "open failed");
 }
 
-HANDLE open_root_dir(const std::filesystem::path& root, bool mutate, Error& err)
+HANDLE open_root_once(const std::wstring& path, DWORD access, DWORD& win_err)
 {
-    const std::wstring w = path_w(root);
-    DWORD access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
-    // Delete is refused on a user-profile directory even when listing and
-    // reading files there is allowed. A read must not ask for it.
-    if (mutate)
-        access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | DELETE;
     const HANDLE h = CreateFileW(
-        w.c_str(),
+        path.c_str(),
         access,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS,
         nullptr);
+    win_err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    return h;
+}
+
+HANDLE open_root_dir(const std::filesystem::path& root, bool mutate, Error& err)
+{
+    const std::wstring w = path_w(root);
+    const DWORD read = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
+    // The share root is only a parent. Adding a target folder needs
+    // FILE_ADD_SUBDIRECTORY. DELETE here means "delete this folder", which
+    // fails while an editor has the share open. Rename and unlink ask for
+    // DELETE on the child handle, not on the root.
+    const DWORD access = mutate ? (read | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY) : read;
+    DWORD win_err = 0;
+    const HANDLE h = open_root_once(w, access, win_err);
     if (h == INVALID_HANDLE_VALUE) {
-        const DWORD e = GetLastError();
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+        if (win_err == ERROR_FILE_NOT_FOUND || win_err == ERROR_PATH_NOT_FOUND)
             err = Error::make("ENOENT", "Not found");
-        else if (e == ERROR_ACCESS_DENIED)
+        else if (win_err == ERROR_ACCESS_DENIED)
             err = Error::make("EACCES", "cannot open the shared folder");
-        else if (e == ERROR_SHARING_VIOLATION)
+        else if (win_err == ERROR_SHARING_VIOLATION)
             err = Error::make("EBUSY", "the shared folder is in use");
         else
             err = Error::make("EIO", "mount root is invalid");
@@ -212,7 +220,9 @@ struct OpenOpts {
     bool exclusive = false;
     bool write = false;
     bool delete_access = false;
-    /// Create and delete rights. A read walks without them.
+    /// FILE_WRITE_ATTRIBUTES only. SetFileTime does not need delete or write-data.
+    bool attributes = false;
+    /// Right to add children under this directory. Delete stays on delete_access.
     bool mutate = false;
     /// Open the reparse point itself (for unlink). Default rejects links.
     bool allow_reparse = false;
@@ -236,13 +246,18 @@ HANDLE open_relative(HANDLE parent, const std::wstring& name, OpenOpts opts, Err
     ACCESS_MASK access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     if (opts.directory) {
         access |= FILE_LIST_DIRECTORY | FILE_TRAVERSE;
-        if (opts.mutate || opts.write || opts.delete_access)
-            access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | DELETE;
+        if (opts.mutate)
+            access |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+        if (opts.delete_access)
+            access |= FILE_DELETE_CHILD | DELETE;
     }
+    if (opts.attributes)
+        access |= FILE_WRITE_ATTRIBUTES;
     if (opts.write)
-        // DELETE is required for NtSetInformationFile FileRenameInformation.
+        // DELETE is required for NtSetInformationFile FileRenameInformation
+        // on this handle. Timestamp updates use attributes instead.
         access |= FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE;
-    else if (!opts.directory)
+    else if (!opts.directory && !opts.attributes)
         access |= FILE_GENERIC_READ;
     if (opts.delete_access)
         access |= DELETE;
@@ -640,7 +655,7 @@ Error NativeDir::bump_mtime(std::string_view name)
     Error err;
     OpenOpts opts;
     opts.directory = false;
-    opts.write = true;
+    opts.attributes = true;
     HANDLE child = open_relative(static_cast<HANDLE>(handle_), w, opts, err);
     if (child == INVALID_HANDLE_VALUE) {
         // Try as directory.
@@ -653,6 +668,36 @@ Error NativeDir::bump_mtime(std::string_view name)
     FILETIME now {};
     GetSystemTimeAsFileTime(&now);
     const BOOL ok = SetFileTime(child, nullptr, nullptr, &now);
+    CloseHandle(child);
+    return ok ? Error::ok() : Error::make("EACCES", "could not update mtime");
+}
+
+Error NativeDir::set_mtime(std::string_view name, std::int64_t unix_ms)
+{
+    if (is_invalid(handle_))
+        return Error::make("EIO", "directory is closed");
+    if (unix_ms <= 0)
+        return Error::make("EINVAL", "mtime is required");
+    const auto w = std::filesystem::path(std::string(name)).wstring();
+    if (bad_name_w(w))
+        return Error::make("EACCES", "path traversal");
+    Error err;
+    OpenOpts opts;
+    opts.directory = false;
+    opts.attributes = true;
+    HANDLE child = open_relative(static_cast<HANDLE>(handle_), w, opts, err);
+    if (child == INVALID_HANDLE_VALUE) {
+        err = Error::ok();
+        opts.directory = true;
+        child = open_relative(static_cast<HANDLE>(handle_), w, opts, err);
+        if (child == INVALID_HANDLE_VALUE)
+            return err;
+    }
+    const auto ticks = static_cast<std::uint64_t>(unix_ms) * 10000ULL + 116444736000000000ULL;
+    FILETIME written {};
+    written.dwLowDateTime = static_cast<DWORD>(ticks);
+    written.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+    const BOOL ok = SetFileTime(child, nullptr, nullptr, &written);
     CloseHandle(child);
     return ok ? Error::ok() : Error::make("EACCES", "could not update mtime");
 }
@@ -813,7 +858,7 @@ Error native_mkdir_p(const std::filesystem::path& root, std::string_view rel)
     if (rel.empty())
         return Error::ok();
     Error err;
-    NativeDir parent = NativeDir::open_parent(root, rel, true, err);
+    NativeDir parent = NativeDir::open_parent(root, rel, true, err, true);
     if (err)
         return err;
     return parent.mkdir(NativeDir::leaf_name(rel));

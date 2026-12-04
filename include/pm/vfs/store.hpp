@@ -197,6 +197,9 @@ public:
     /// directory. Never truncates existing file contents. Exclusive create.
     NodeResult touch(const Caller& caller, std::string_view mount, std::string_view subpath,
                      const OperationContext& ctx = {}) const;
+    /// Set mtime on an existing file or directory. Unix milliseconds. Does not create.
+    NodeResult set_mtime(const Caller& caller, std::string_view mount, std::string_view subpath,
+                         std::int64_t unix_ms, const OperationContext& ctx = {}) const;
     NodeResult mkdir(const Caller& caller, std::string_view mount, std::string_view subpath,
                      const OperationContext& ctx = {}) const;
     Error remove(const Caller& caller, std::string_view mount, std::string_view subpath,
