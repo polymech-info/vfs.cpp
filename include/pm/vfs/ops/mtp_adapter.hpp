@@ -15,13 +15,13 @@ struct MtpFolderEntry {
 };
 
 struct MtpAdapter {
-    DestInfo (*dest_stat)(std::string_view uri) = nullptr;
-    CopyResult (*ensure_dir)(std::string_view uri) = nullptr;
+    Result<FileObservation> (*dest_stat)(std::string_view uri) = nullptr;
+    Result<void> (*ensure_dir)(std::string_view uri) = nullptr;
     std::vector<MtpFolderEntry> (*list_children)(
         std::string_view folder,
         std::string& err,
         Issue& issue) = nullptr;
-    CopyResult (*copy_file)(
+    Result<Receipt> (*copy_file)(
         std::string_view src,
         std::string_view dest_file,
         ByteProgress on_progress,

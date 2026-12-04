@@ -1,6 +1,6 @@
 #pragma once
 
-#include <pm/vfs/ops/job.hpp>
+#include <pm/vfs/ops/result.hpp>
 
 #include <cstdint>
 #include <functional>
@@ -10,27 +10,6 @@
 #include <vector>
 
 namespace pm::vfs::ops {
-
-struct DestInfo {
-    bool ok = false;
-    bool exists = false;
-    bool is_dir = false;
-    bool is_link = false;
-    /// False means the backend did not report a size. Zero is a real empty file.
-    bool size_known = false;
-    std::uint64_t size = 0;
-    std::int64_t mtime = 0;
-    std::string err;
-    Issue issue = Issue::None;
-};
-
-struct CopyResult {
-    bool ok = false;
-    bool cancelled = false;
-    std::string err;
-    std::uint64_t bytes = 0;
-    Issue issue = Issue::None;
-};
 
 struct CopyNode {
     std::string src;
@@ -82,13 +61,13 @@ struct CollectHooks {
 using ByteProgress = std::function<void(std::uint64_t have, std::uint64_t total)>;
 using CancelCheck = std::function<bool()>;
 
-[[nodiscard]] DestInfo dest_stat(std::string_view uri);
+[[nodiscard]] Result<FileObservation> dest_stat(std::string_view uri);
 [[nodiscard]] std::string leaf_name(std::string_view uri);
 [[nodiscard]] std::string join_dest(std::string_view dest_folder, std::string_view leaf);
 [[nodiscard]] std::string suggest_rename(std::string_view dest_uri);
-[[nodiscard]] CopyResult ensure_dir(std::string_view uri);
+[[nodiscard]] Result<void> ensure_dir(std::string_view uri);
 /// Create an empty file. Parent folders are created. Existing file is overwritten.
-[[nodiscard]] CopyResult create_empty_file(std::string_view uri);
+[[nodiscard]] Result<void> create_empty_file(std::string_view uri);
 /// `take` is this path. `descend` is a directory the walk must still enter
 /// so a later include rule can recover a child.
 struct FilterChoice {
@@ -129,7 +108,7 @@ enum class CopyWriteMode {
     Reget,
 };
 
-[[nodiscard]] CopyResult copy_file(
+[[nodiscard]] Result<Receipt> copy_file(
     std::string_view src,
     std::string_view dest_file,
     ByteProgress on_progress = {},
@@ -137,10 +116,10 @@ enum class CopyWriteMode {
     CopyWriteMode write_mode = CopyWriteMode::Replace,
     bool verify = false);
 /// Delete one file. A directory is removed only when `recursive` is set.
-/// Missing path is ok. The caller decides recursion; a directory stat does not.
-[[nodiscard]] CopyResult remove_uri(std::string_view uri, bool recursive = false);
-/// Same-volume local rename. Other pairs leave `ok` false without failing the job.
-[[nodiscard]] CopyResult rename_uri(std::string_view src, std::string_view dest);
+/// Missing path is success. The caller decides recursion; a directory stat does not.
+[[nodiscard]] Result<void> remove_uri(std::string_view uri, bool recursive = false);
+/// Same-volume local rename. Other pairs return an error without failing the job.
+[[nodiscard]] Result<Receipt> rename_uri(std::string_view src, std::string_view dest);
 
 struct SourceIdentity {
     bool ok = false;

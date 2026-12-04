@@ -388,11 +388,11 @@ bool apply_decision(Job& job, Decision decision, std::string& dest_file)
     return CopyWriteMode::Replace;
 }
 
-bool should_skip_if_newer(const DestInfo& dest, const DestInfo& src)
+bool should_skip_if_newer(const FileObservation& dest, const Result<FileObservation>& src)
 {
-    if (dest.mtime == 0 || src.mtime == 0)
+    if (!src || dest.mtime == 0 || src->mtime == 0)
         return false;
-    return src.mtime <= dest.mtime;
+    return src->mtime <= dest.mtime;
 }
 
 void note_node(
@@ -509,21 +509,19 @@ bool Queue::remove_source(
                 job.error = "The copy finished. The source was kept.";
             return false;
         }
-        const CopyResult gone = remove_uri(src);
-        if (gone.ok)
+        const auto gone = remove_uri(src);
+        if (gone)
             return true;
-        if (gone.issue == Issue::NotFound)
+        if (gone.error().code == Issue::NotFound)
             return true;
-        const bool not_empty = gone.err.find("not empty") != std::string::npos
-            || gone.err.find("Not empty") != std::string::npos;
+        const bool not_empty = gone.error().message.find("not empty") != std::string::npos
+            || gone.error().message.find("Not empty") != std::string::npos;
         if (leftover_ok && not_empty)
             return true;
-        const std::string detail = gone.err.empty()
+        const std::string detail = gone.error().message.empty()
             ? "Could not remove the source."
-            : gone.err;
-        const Issue issue = gone.issue != Issue::None
-            ? gone.issue
-            : Issue::Failed;
+            : gone.error().message;
+        const Issue issue = issue_code(gone.error());
         if (!is_skippable(issue)) {
             job.state = State::Failed;
             job.error = detail;
@@ -1313,8 +1311,8 @@ void Queue::run_compress(Job& job, std::uint64_t id)
         job.error = "Compress writes a zip in a local folder.";
         return;
     }
-    const DestInfo existing = dest_stat(job.dest);
-    if (existing.ok && existing.exists) {
+    const auto existing = dest_stat(job.dest);
+    if (existing && existing->exists) {
         job.state = State::Failed;
         job.error = "Already exists.";
         return;
@@ -1474,9 +1472,9 @@ void Queue::run_delete(Job& job, std::uint64_t id)
                     return false;
                 }
                 if (!tree) {
-                    const DestInfo st = dest_stat(path);
-                    if (!st.ok || (st.exists && st.is_dir && !st.is_link)) {
-                        if (!st.ok || !st.exists)
+                    const auto st = dest_stat(path);
+                    if (!st || (st->exists && st->is_dir && !st->is_link)) {
+                        if (!st || !st->exists)
                             return true;
                         std::error_code empty_ec;
                         const bool empty = fs::is_empty(
@@ -1509,15 +1507,15 @@ void Queue::run_delete(Job& job, std::uint64_t id)
                 const auto wipe = [&](auto&& self, const std::string& child) -> bool {
                     if (!checkpoint(job, id))
                         return false;
-                    const DestInfo st = dest_stat(child);
-                    if (!st.exists && st.err.empty())
+                    const auto st = dest_stat(child);
+                    if ((st && !st->exists) || (!st && st.error().message.empty()))
                         return true;
-                    if (!st.ok) {
+                    if (!st) {
                         ec = std::make_error_code(std::errc::io_error);
                         return false;
                     }
                     const fs::path native = media::path::path_from_utf8(child);
-                    if (!st.is_dir || st.is_link) {
+                    if (!st->is_dir || st->is_link) {
                         fs::remove(native, ec);
                         return !ec;
                     }
@@ -1543,12 +1541,12 @@ void Queue::run_delete(Job& job, std::uint64_t id)
                 if (!wiped && !ec)
                     ec = std::make_error_code(std::errc::io_error);
             } else {
-                const CopyResult gone = remove_uri(path, tree);
-                if (!gone.ok && gone.issue != Issue::NotFound) {
+                const auto gone = remove_uri(path, tree);
+                if (!gone && gone.error().code != Issue::NotFound) {
                     const IoAction action = recover(
                         path,
-                        gone.issue,
-                        gone.err.empty() ? "Could not delete." : gone.err);
+                        issue_code(gone.error()),
+                        gone.error().message.empty() ? "Could not delete." : gone.error().message);
                     if (action == IoAction::Retry)
                         continue;
                     return action == IoAction::Skip;
@@ -1595,15 +1593,15 @@ void Queue::run_delete(Job& job, std::uint64_t id)
         if (held_back(path))
             return true;
         publish_collect(job, id, path, count_self);
-        DestInfo st;
+        Result<FileObservation> st;
         for (;;) {
             st = dest_stat(path);
-            if (st.ok)
+            if (st)
                 break;
             const IoAction action = recover(
                 path,
-                st.issue,
-                st.err.empty() ? "Unable to read the source." : st.err);
+                issue_code(st.error()),
+                st.error().message.empty() ? "Unable to read the source." : st.error().message);
             if (action == IoAction::Retry)
                 continue;
             if (action == IoAction::Skip) {
@@ -1612,7 +1610,7 @@ void Queue::run_delete(Job& job, std::uint64_t id)
             }
             return false;
         }
-        if (!st.exists || !st.is_dir)
+        if (!st->exists || !st->is_dir)
             return true;
         for (;;) {
             std::error_code ec;
@@ -1655,10 +1653,10 @@ void Queue::run_delete(Job& job, std::uint64_t id)
             return true;
         if (!checkpoint(job, id))
             return false;
-        const DestInfo st = dest_stat(path);
-        if (!st.ok || !st.exists)
+        const auto st = dest_stat(path);
+        if (!st || !st->exists)
             return true;
-        if (!st.is_dir)
+        if (!st->is_dir)
             return erase(path, false);
         std::error_code ec;
         try {
@@ -1687,20 +1685,20 @@ void Queue::run_delete(Job& job, std::uint64_t id)
         if (!checkpoint(job, id))
             return false;
         publish_collect(job, id, path, true);
-        DestInfo st;
+        Result<FileObservation> st;
         for (;;) {
             st = dest_stat(path);
-            if (st.ok)
+            if (st)
                 break;
             const IoAction action = recover(
                 path,
-                st.issue,
-                st.err.empty() ? "Unable to read the source." : st.err);
+                issue_code(st.error()),
+                st.error().message.empty() ? "Unable to read the source." : st.error().message);
             if (action == IoAction::Retry)
                 continue;
             return action == IoAction::Skip;
         }
-        if (!st.exists)
+        if (!st->exists)
             return true;
         const Kind kind = classify(path);
         if (kind != Kind::None) {
@@ -1714,9 +1712,9 @@ void Queue::run_delete(Job& job, std::uint64_t id)
                 fail(path, "Delete masks apply to local folders.");
                 return false;
             }
-            return erase(path, st.is_dir);
+            return erase(path, st->is_dir);
         }
-        const FilterChoice choice = filter_choice(path, st.is_dir, job.filter);
+        const FilterChoice choice = filter_choice(path, st->is_dir, job.filter);
         const bool plain = job.filter.mask == pm::filters::MaskKind::None
             && job.filter.include.empty()
             && job.filter.exclude.empty();
@@ -1726,7 +1724,7 @@ void Queue::run_delete(Job& job, std::uint64_t id)
             && !job.filter.use_npmignore
             && !job.filter.use_dockerignore
             && !job.filter.use_dotignore;
-        if (!st.is_dir)
+        if (!st->is_dir)
             return choice.take ? erase(path, false) : true;
         if (!choice.descend && !choice.take)
             return true;
@@ -1839,8 +1837,8 @@ void Queue::run_job(std::uint64_t id)
         if ((job.op == Op::Copy || job.op == Op::Move)
             && classify(src) == Kind::None
             && classify(job.dest) == Kind::None) {
-            const DestInfo root = dest_stat(src);
-            if (root.ok && root.is_dir && !root.is_link) {
+            const auto root = dest_stat(src);
+            if (root && root->is_dir && !root->is_link) {
                 const std::string placed = job.into_dest
                     ? job.dest
                     : join_dest(job.dest, leaf_name(src));
@@ -1876,18 +1874,18 @@ void Queue::run_job(std::uint64_t id)
 
         if (job.op == Op::Mkdir || job.op == Op::Touch) {
             const std::string target = src;
-            DestInfo st;
+            Result<FileObservation> st;
             bool st_ready = false;
             for (;;) {
                 st = dest_stat(target);
-                if (st.ok) {
+                if (st) {
                     st_ready = true;
                     break;
                 }
-                const Issue issue = st.issue != Issue::None ? st.issue : Issue::Failed;
-                const std::string detail = st.err.empty()
+                const Issue issue = issue_code(st.error());
+                const std::string detail = st.error().message.empty()
                     ? "Could not inspect the destination."
-                    : st.err;
+                    : st.error().message;
                 if (!is_skippable(issue)) {
                     job.state = State::Failed;
                     job.error = detail;
@@ -1909,12 +1907,12 @@ void Queue::run_job(std::uint64_t id)
             }
 
             if (job.op == Op::Mkdir) {
-                if (st.exists && st.is_dir) {
+                if (st->exists && st->is_dir) {
                     job.progress.files_done++;
                     note_node(job, NodeStatus::Ok, target, target);
                     continue;
                 }
-                if (st.exists && !st.is_dir) {
+                if (st->exists && !st->is_dir) {
                     const IoAction action = ask_io(
                         job,
                         id,
@@ -1931,17 +1929,15 @@ void Queue::run_job(std::uint64_t id)
                 }
                 bool made_ok = false;
                 for (;;) {
-                    const CopyResult made = ensure_dir(target);
-                    if (made.ok) {
+                    const auto made = ensure_dir(target);
+                    if (made) {
                         made_ok = true;
                         break;
                     }
-                    const Issue issue = made.issue != Issue::None
-                        ? made.issue
-                        : Issue::Failed;
-                    const std::string detail = made.err.empty()
+                    const Issue issue = issue_code(made.error());
+                    const std::string detail = made.error().message.empty()
                         ? "Could not create the folder."
-                        : made.err;
+                        : made.error().message;
                     if (!is_skippable(issue)) {
                         job.state = State::Failed;
                         job.error = detail;
@@ -1965,14 +1961,14 @@ void Queue::run_job(std::uint64_t id)
                 continue;
             }
 
-            if (st.exists && st.is_dir) {
+            if (st->exists && st->is_dir) {
                 job.state = State::Failed;
                 job.error = "A folder already exists at this path.";
                 note_node(
                     job, NodeStatus::Failed, target, target, Issue::PathInvalid);
                 break;
             }
-            if (st.exists) {
+            if (st->exists) {
                 bool write = false;
                 if (job.mode == ConflictMode::Manual) {
                     const Decision chosen = wait_decision(
@@ -2028,17 +2024,15 @@ void Queue::run_job(std::uint64_t id)
             }
             bool made_ok = false;
             for (;;) {
-                const CopyResult made = create_empty_file(target);
-                if (made.ok) {
+                const auto made = create_empty_file(target);
+                if (made) {
                     made_ok = true;
                     break;
                 }
-                const Issue issue = made.issue != Issue::None
-                    ? made.issue
-                    : Issue::Failed;
-                const std::string detail = made.err.empty()
+                const Issue issue = issue_code(made.error());
+                const std::string detail = made.error().message.empty()
                     ? "Could not create the file."
-                    : made.err;
+                    : made.error().message;
                 if (!is_skippable(issue)) {
                     job.state = State::Failed;
                     job.error = detail;
@@ -2068,15 +2062,15 @@ void Queue::run_job(std::uint64_t id)
             || job.filter.use_dotignore
             || !job.filter.rules.empty();
         if (mask_blocks_rename && !job.filter.mask_inverse) {
-            const DestInfo src_st = dest_stat(src);
-            mask_blocks_rename = !src_st.ok
-                || src_st.is_dir
+            const auto src_st = dest_stat(src);
+            mask_blocks_rename = !src_st
+                || src_st->is_dir
                 || !filter_accepts(src, false, job.filter);
         }
         bool skip_fast_rename = job.into_dest;
         if (!skip_fast_rename && job.filter.skip_vcs) {
-            const DestInfo src_st = dest_stat(src);
-            skip_fast_rename = src_st.ok && src_st.is_dir && !src_st.is_link;
+            const auto src_st = dest_stat(src);
+            skip_fast_rename = src_st && src_st->is_dir && !src_st->is_link;
         }
         if (job.op == Op::Move
             && !skip_fast_rename
@@ -2088,15 +2082,15 @@ void Queue::run_job(std::uint64_t id)
             const std::string leaf = leaf_name(src);
             const std::string dest = join_dest(job.dest, leaf);
             if (!leaf.empty() && !dest.empty()) {
-                const DestInfo dest_st = dest_stat(dest);
-                if (dest_st.ok && !dest_st.exists) {
-                    const CopyResult renamed = rename_uri(src, dest);
-                    if (renamed.ok) {
+                const auto dest_st = dest_stat(dest);
+                if (dest_st && !dest_st->exists) {
+                    const auto renamed = rename_uri(src, dest);
+                    if (renamed) {
                         job.progress.collecting = false;
                         job.progress.files_done++;
                         if (job.progress.files_done > job.progress.files_total)
                             job.progress.files_total = job.progress.files_done;
-                        job.progress.bytes += renamed.bytes;
+                        job.progress.bytes += renamed->bytes;
                         note_node(job, NodeStatus::Ok, src, dest);
                         {
                             std::lock_guard lock(m_mu);
@@ -2152,8 +2146,8 @@ void Queue::run_job(std::uint64_t id)
         CollectResult collected;
         bool collected_ok = false;
         for (;;) {
-            const DestInfo source = dest_stat(src);
-            if (job.into_dest && source.ok && source.exists && source.is_dir)
+            const auto source = dest_stat(src);
+            if (job.into_dest && source && source->exists && source->is_dir)
                 collected = collect_copy_at(src, job.dest, job.filter, hooks);
             else
                 collected = collect_copy_nodes(src, job.dest, job.filter, hooks);
@@ -2240,18 +2234,18 @@ void Queue::run_job(std::uint64_t id)
             break;
 
         {
-            const CopyResult dest_dir = ensure_dir(job.dest);
-            if (!dest_dir.ok) {
+            const auto dest_dir = ensure_dir(job.dest);
+            if (!dest_dir) {
                 job.state = State::Failed;
-                job.error = dest_dir.err.empty()
+                job.error = dest_dir.error().message.empty()
                     ? "Could not create the destination folder."
-                    : dest_dir.err;
+                    : dest_dir.error().message;
                 note_node(
                     job,
                     NodeStatus::Failed,
                     src,
                     job.dest,
-                    dest_dir.issue != Issue::None ? dest_dir.issue : Issue::Failed);
+                    issue_code(dest_dir.error()));
                 break;
             }
         }
@@ -2284,16 +2278,14 @@ void Queue::run_job(std::uint64_t id)
                 bool made_ok = false;
                 for (;;) {
                     const auto made = ensure_dir(node.dest);
-                    if (made.ok) {
+                    if (made) {
                         made_ok = true;
                         break;
                     }
-                    const std::string detail = made.err.empty()
+                    const std::string detail = made.error().message.empty()
                         ? "Could not create the destination folder."
-                        : made.err;
-                    const Issue issue = made.issue != Issue::None
-                        ? made.issue
-                        : Issue::Failed;
+                        : made.error().message;
+                    const Issue issue = issue_code(made.error());
                     if (!is_skippable(issue)) {
                         job.state = State::Failed;
                         job.error = detail;
@@ -2320,26 +2312,24 @@ void Queue::run_job(std::uint64_t id)
             if (job.progress.file_name.empty())
                 job.progress.file_name = node.src;
 
-            DestInfo dest;
+            Result<FileObservation> dest;
             bool dest_ready = false;
             for (;;) {
                 dest = dest_stat(dest_file);
-                if (dest.ok || dest.err.empty()
+                if (dest || dest.error().message.empty()
                     || classify(dest_file) == Kind::None) {
                     dest_ready = true;
                     break;
                 }
-                const Issue issue = dest.issue != Issue::None
-                    ? dest.issue
-                    : Issue::Failed;
+                const Issue issue = issue_code(dest.error());
                 if (!is_skippable(issue)) {
                     job.state = State::Failed;
-                    job.error = dest.err;
+                    job.error = dest.error().message;
                     note_node(job, NodeStatus::Failed, node.src, dest_file, issue);
                     break;
                 }
                 const IoAction action = ask_io(
-                    job, id, issue, node.src, dest_file, dest.err);
+                    job, id, issue, node.src, dest_file, dest.error().message);
                 note_io(job, action, node.src, dest_file, issue);
                 if (action == IoAction::Skip)
                     break;
@@ -2353,8 +2343,8 @@ void Queue::run_job(std::uint64_t id)
             }
 
             CopyWriteMode write_mode = CopyWriteMode::Create;
-            if (dest.ok && dest.exists) {
-                if (dest.is_dir && !node.is_dir) {
+            if (dest && dest->exists) {
+                if (dest->is_dir && !node.is_dir) {
                     const std::string detail = "Cannot overwrite directory.";
                     const IoAction action = ask_io(
                         job, id, Issue::PathInvalid, node.src, dest_file, detail);
@@ -2378,11 +2368,11 @@ void Queue::run_job(std::uint64_t id)
                     conflict.source = node.src;
                     conflict.destination = dest_file;
                     conflict.suggested = suggest_rename(dest_file);
-                    conflict.destination_size = dest.size;
-                    conflict.destination_is_dir = dest.is_dir;
-                    const DestInfo src_info = dest_stat(node.src);
-                    if (src_info.ok)
-                        conflict.source_size = src_info.size;
+                    conflict.destination_size = dest->size;
+                    conflict.destination_is_dir = dest->is_dir;
+                    const auto src_info = dest_stat(node.src);
+                    if (src_info)
+                        conflict.source_size = src_info->size;
                     else
                         conflict.source_size = node.size;
                     const Decision chosen = wait_decision(id, std::move(conflict));
@@ -2449,7 +2439,7 @@ void Queue::run_job(std::uint64_t id)
                     continue;
                 }
                 if (decision == ConflictStrategy::IfNewer) {
-                    if (should_skip_if_newer(dest, dest_stat(node.src))) {
+                    if (should_skip_if_newer(*dest, dest_stat(node.src))) {
                         job.progress.files_skipped++;
                         note_node(job, NodeStatus::Skipped, node.src, dest_file, Issue::Exists);
                         job.done_src.push_back(node.src);
@@ -2483,7 +2473,7 @@ void Queue::run_job(std::uint64_t id)
                 }
             }
 
-            CopyResult copied;
+            Result<Receipt> copied;
             bool copied_ok = false;
             const SourceIdentity before = (job.op == Op::Move && !node.is_dir)
                 ? source_identity(node.src)
@@ -2510,21 +2500,19 @@ void Queue::run_job(std::uint64_t id)
                     },
                     write_mode,
                     job.policy.verify_dest);
-                if (copied.cancelled) {
+                if (!copied && copied.error().cancelled) {
                     job.state = State::Cancelled;
                     note_node(job, NodeStatus::Cancelled, node.src, dest_file);
                     break;
                 }
-                if (copied.ok) {
+                if (copied) {
                     copied_ok = true;
                     break;
                 }
-                const std::string detail = copied.err.empty()
+                const std::string detail = copied.error().message.empty()
                     ? "Copy failed."
-                    : copied.err;
-                const Issue issue = copied.issue != Issue::None
-                    ? copied.issue
-                    : Issue::Failed;
+                    : copied.error().message;
+                const Issue issue = issue_code(copied.error());
                 if (!is_skippable(issue)) {
                     job.state = State::Failed;
                     job.error = detail;
@@ -2546,7 +2534,7 @@ void Queue::run_job(std::uint64_t id)
             }
             note_node(job, NodeStatus::Ok, node.src, dest_file);
             job.progress.files_done++;
-            job.progress.bytes += copied.bytes;
+            job.progress.bytes += copied->bytes;
             {
                 std::lock_guard lock(m_mu);
                 auto it = m_jobs.find(id);

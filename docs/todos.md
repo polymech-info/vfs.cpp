@@ -2,13 +2,13 @@
 
 Remaining work after the one-way `tanit-cli sync` slice. The journal is the binary log in `packages/commons.cpp/src/fs` (`config_dir/vfs/sync/<id>/journal.bin` and `vfs/op/`). Do not switch it to JSONL, SQLite, or a checksum of every file.
 
-Shipped and covered by `npm run test:vfs-sync`: if-newer sync, rules, exclusive temps, size check, `--verify`, links not followed, copy-into-child, a junction that points back at the source, empty destination, reget prefix mismatch, filtered delete, pause/resume task folders, torn journal tail, damaged middle record, compaction, and coalesced pending puts.
+Shipped and covered by `npm run test:vfs-sync`: if-newer sync, rules, exclusive temps, size check, `--verify`, links not followed, copy-into-child, a junction that points back at the source, empty destination, reget prefix mismatch, filtered delete, pause/resume task folders, torn journal tail, damaged middle record, compaction, coalesced pending puts, and the two-way decision table (`tanit-cli test core reconcile`).
 
 ## Release
 
 - [ ] Tanit VFS create-only on the server. The client checks twice, then uploads. Two writers can still replace the same path. `write_stream` needs a create that fails when the path exists.
-- [ ] Hold the exclusive temp handle until the bytes are written. `create_exclusive_temp` still closes `CREATE_NEW` / `O_EXCL` and the copy opens the path again.
-- [ ] RAII for staging files. SSH, FTP, and VFS stage paths are removed on each return. One early return still leaks the temp.
+- [x] Hold the exclusive temp handle until the local bytes are written. Staging still closes that handle so SSH, FTP, and VFS can open the path.
+- [x] RAII for staging files. A `TempFile` removes the path unless the commit keeps it.
 - [ ] Cancel a CMS upload while the body is in flight. Cancel is checked only before `upload_vfs_file`.
 - [ ] Reget through a temp. Append already does. Reget still extends the destination before a failure or cancel.
 
@@ -37,14 +37,14 @@ Create-only is atomic for local files. Everywhere else it is a stat, then a writ
 
 ## Journal
 
-- [ ] Record a durable intent before a delete that would propagate to the other side. Ordinary copies do not need this. Bidirectional delete does.
+- [ ] Record a durable intent before a delete that would propagate to the other side. The intent stores the expected observation. Recovery retries only when a fresh stat still matches. Ordinary copies do not need this.
 - [ ] Do not infer deletions from a scan that did not finish.
 - [ ] Fault-injection tests: short write, torn tail, bad frame in the middle, flush failure that must not duplicate a committed record, coalesce that stops at `begin` / `complete` / `abort`.
 - [ ] Android does not call `vfs::ops::Queue` yet. The journal source is on the agent list so the library is there when a phone task uses it.
 
 ## Not this slice
 
-- [ ] Two-way sync. One-way copy does not delete extras at the destination.
+- [ ] Two-way conflict copies and deletes. `sync --two-way` locks the pair, then scans two local folders, copies one-sided changes, and keeps the pair archive. The same folder, a nested folder, a junction, and `--conflict newer` are refused. A destination that appears after the scan is not overwritten. Still to do: keeping the older file, `--delete` / `--max-delete`, and folders that are not local. Spec: `docs/sync.md`. `sync` without `--two-way` stays one-way.
 - [ ] Android include/exclude rule UI.
 - [ ] Mandatory content hashes. `--verify` remains the opt-in byte compare. Remote success is backend success plus the size check when the size is known.
-- [ ] Splitting `copy.cpp` along `docs/cpp-style.md`. Do that when the safety list above is done, not instead of it.
+- [ ] Splitting `copy.cpp` into the file layout in `docs/cpp-style.md`. The ops API now returns `Result`, stats return `FileObservation`, and exclusive temps are `TempFile`. The long copy paths still accumulate an `Attempt` and finish into `Result`.
