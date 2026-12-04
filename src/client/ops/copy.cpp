@@ -1,4 +1,5 @@
 #include <pm/vfs/ops/copy.hpp>
+#include <pm/vfs/time.hpp>
 
 #include "core/settings_store.hpp"
 
@@ -1156,8 +1157,11 @@ SourceIdentity source_identity(std::string_view uri)
             ULARGE_INTEGER ticks{};
             ticks.LowPart = info.ftLastWriteTime.dwLowDateTime;
             ticks.HighPart = info.ftLastWriteTime.dwHighDateTime;
-            out.mtime = static_cast<std::int64_t>(ticks.QuadPart);
-            out.mtime_known = true;
+            const pm::vfs::time::Timestamp written = pm::vfs::time::from_filetime(ticks.QuadPart);
+            if (written.known) {
+                out.mtime = written.unix_ns;
+                out.mtime_known = true;
+            }
         }
         CloseHandle(handle);
     }
@@ -1893,9 +1897,12 @@ Result<FileTimes> capture_times(std::string_view src)
     if (!info)
         return info.error();
     FileTimes times;
-    // Seconds since the Unix epoch. A millisecond value would land centuries ahead.
-    if (info->mtime > 0 && info->mtime <= 100'000'000'000LL)
-        times.modified_ns = info->mtime * k_ns_per_sec;
+    // dest_stat reports Unix seconds. The unit is the stat contract, not a guess from the magnitude.
+    if (info->mtime > 0) {
+        const pm::vfs::time::Timestamp written = pm::vfs::time::from_unix_seconds(info->mtime);
+        if (written.known)
+            times.modified_ns = written.unix_ns;
+    }
     return times;
 }
 
@@ -2383,7 +2390,8 @@ Attempt deliver_local_to_vfs(
     std::uint64_t expected,
     const ByteProgress& on_progress,
     const CancelCheck& cancel,
-    CopyWriteMode write_mode)
+    CopyWriteMode write_mode,
+    DestExpectation expect = {})
 {
     Attempt out;
     if (write_mode == CopyWriteMode::Create) {
@@ -2429,7 +2437,11 @@ Attempt deliver_local_to_vfs(
                     on_progress(have, total);
             },
             cancel,
-            mtime_ms);
+            mtime_ms,
+            write_mode == CopyWriteMode::Create,
+            expect.check,
+            expect.size,
+            expect.mtime_ms);
         out.ok = put.ok;
         out.err = put.err;
         if (!put.ok) {
@@ -2437,7 +2449,7 @@ Attempt deliver_local_to_vfs(
                 out.cancelled = true;
                 out.err = "Cancelled";
             } else {
-                out.issue = Issue::Failed;
+                out.issue = put.http == 409 ? Issue::Exists : Issue::Failed;
             }
             return out;
         }
@@ -2479,7 +2491,8 @@ Result<Receipt> copy_file(
     ByteProgress on_progress,
     CancelCheck cancel,
     CopyWriteMode write_mode,
-    bool verify)
+    bool verify,
+    DestExpectation expect)
 {
     Attempt out;
     if (dest_file.empty()) {
@@ -2634,7 +2647,7 @@ Result<Receipt> copy_file(
             out.issue = from_ec(ec);
             return out.finish();
         }
-        return deliver_local_to_vfs(dest, local, static_cast<std::uint64_t>(size), on_progress, cancel, write_mode).finish();
+        return deliver_local_to_vfs(dest, local, static_cast<std::uint64_t>(size), on_progress, cancel, write_mode, expect).finish();
     }
 
     if (src_kind == Kind::Ssh) {
@@ -2758,7 +2771,7 @@ Result<Receipt> copy_file(
                 out.err = "Invalid vfs:// destination.";
                 return out.finish();
             }
-            out = deliver_local_to_vfs(dest, stage->path(), staged_size, on_progress, cancel, write_mode);
+            out = deliver_local_to_vfs(dest, stage->path(), staged_size, on_progress, cancel, write_mode, expect);
             return out.finish();
         }
         out.ok = false;
@@ -2885,7 +2898,7 @@ Result<Receipt> copy_file(
             out.err = "Invalid vfs:// destination.";
             return out.finish();
         }
-        out = deliver_local_to_vfs(dest, stage->path(), staged_size, on_progress, cancel, write_mode);
+        out = deliver_local_to_vfs(dest, stage->path(), staged_size, on_progress, cancel, write_mode, expect);
         return out.finish();
     }
 
@@ -2998,7 +3011,7 @@ Result<Receipt> copy_file(
                 out.err = "Invalid vfs:// destination.";
                 return out.finish();
             }
-            out = deliver_local_to_vfs(dest, stage->path(), staged_size, on_progress, cancel, write_mode);
+            out = deliver_local_to_vfs(dest, stage->path(), staged_size, on_progress, cancel, write_mode, expect);
             return out.finish();
         }
         out.ok = false;

@@ -53,7 +53,24 @@ bool usable(Endpoint& endpoint, std::string& err)
             ch = static_cast<char>(ch - 'A' + 'a');
     }
     endpoint.account = trim(endpoint.account);
-    endpoint.root = normalize_root(endpoint.root);
+    if (endpoint.backend == "vfs") {
+        std::string logical;
+        logical.reserve(endpoint.root.size());
+        for (char ch : endpoint.root) {
+            if (ch == '\\')
+                ch = '/';
+            if (ch == '/' && !logical.empty() && logical.back() == '/')
+                continue;
+            logical.push_back(ch);
+        }
+        while (!logical.empty() && logical.front() == '/')
+            logical.erase(logical.begin());
+        while (logical.size() > 1 && logical.back() == '/')
+            logical.pop_back();
+        endpoint.root = std::move(logical);
+    } else {
+        endpoint.root = normalize_root(endpoint.root);
+    }
     if (endpoint.backend.empty() || endpoint.root.empty()) {
         err = "a pair endpoint needs a backend and a root";
         return false;
@@ -224,6 +241,54 @@ bool PairArchive::load(media::fs::JournalState& state, std::string& err)
     if (!journal_.load(state, err) || state.corrupt) {
         if (err.empty())
             err = "the pair archive is damaged";
+        return false;
+    }
+    return true;
+}
+
+bool PairArchive::retire_legacy(std::string& err)
+{
+    if (!locked_) {
+        err = "the pair archive is not open";
+        return false;
+    }
+    const auto live = dir_ / "archive.bin";
+    const auto backup = dir_ / "archive.bin.tnj1";
+    std::error_code ec;
+    if (!std::filesystem::exists(backup, ec)) {
+        std::filesystem::copy_file(live, backup, ec);
+        if (ec) {
+            err = "the old pair archive could not be kept";
+            return false;
+        }
+    }
+    return journal_.reset_empty(err);
+}
+
+bool PairArchive::replace_legacy(std::string& err)
+{
+    if (!locked_) {
+        err = "the pair archive is not open";
+        return false;
+    }
+    const auto live = dir_ / "archive.bin";
+    const auto backup = dir_ / "archive.bin.tnj1";
+    std::error_code ec;
+    if (!std::filesystem::exists(backup, ec)) {
+        std::filesystem::copy_file(live, backup, ec);
+        if (ec) {
+            err = "the old pair archive could not be kept";
+            return false;
+        }
+    }
+    if (!journal_.discard_stored(err))
+        return false;
+    if (!journal_.flush(true, err)) {
+        std::error_code restore_ec;
+        std::filesystem::copy_file(
+            backup, live, std::filesystem::copy_options::overwrite_existing, restore_ec);
+        if (err.empty())
+            err = "the old pair archive was kept";
         return false;
     }
     return true;

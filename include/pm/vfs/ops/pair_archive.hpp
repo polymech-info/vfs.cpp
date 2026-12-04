@@ -47,7 +47,17 @@ public:
 
     /// False when the file is damaged or the schema is not this one.
     /// A damaged archive is not an empty baseline.
+    /// A schema 1 file loads with `legacy_timestamps` and is not a usable baseline.
     bool load(media::fs::JournalState& state, std::string& err);
+
+    /// Keep `archive.bin.tnj1` and clear the live file so the next records use
+    /// Unix nanoseconds. Does not delete synced files.
+    bool retire_legacy(std::string& err);
+
+    /// After both scans have succeeded, replace the schema 1 file with the
+    /// records queued in this run. Restores the backup if the new file cannot
+    /// be written. Does not delete synced files.
+    bool replace_legacy(std::string& err);
 
     /// Observations follow the arguments passed to `open`, not sorted order.
     void record(std::string_view path, const media::fs::JournalSide& left, const media::fs::JournalSide& right);

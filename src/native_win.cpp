@@ -3,6 +3,7 @@
 #endif
 
 #include "pm/vfs/native.hpp"
+#include "pm/vfs/time.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -920,10 +921,10 @@ Error native_enumerate(const std::filesystem::path& dir, std::vector<NativeDirEn
         ULARGE_INTEGER ticks {};
         ticks.LowPart = data.ftLastWriteTime.dwLowDateTime;
         ticks.HighPart = data.ftLastWriteTime.dwHighDateTime;
-        // FILETIME → Unix ms: subtract 1601–1970 epoch and convert 100ns → ms.
-        if (ticks.QuadPart >= 116444736000000000ULL) {
-            row.mtime_ms =
-                static_cast<std::int64_t>((ticks.QuadPart - 116444736000000000ULL) / 10000ULL);
+        const auto written = pm::vfs::time::from_filetime(ticks.QuadPart);
+        const auto ms = pm::vfs::time::to_unix_millis(written);
+        if (ms) {
+            row.mtime_ms = *ms;
             row.mtime_known = true;
         }
         out.push_back(std::move(row));

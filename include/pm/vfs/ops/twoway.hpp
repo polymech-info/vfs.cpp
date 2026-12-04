@@ -16,14 +16,16 @@ struct TwoWayReport {
     int unchanged = 0;
     int recorded = 0;
     int deletions_pending = 0;
+    int deferred = 0;
     int conflicts = 0;
     int failed = 0;
     std::string pair_id;
     std::string err;
 };
 
-/// Scan both local folders, then copy one-sided changes through the queue.
-/// A failed scan writes nothing. Deletes are left pending.
+/// Scan both folders through the VFS runtime, then copy one-sided changes.
+/// A vfs:// folder is allowed. Any other remote scheme is refused.
+/// A failed or incomplete scan writes nothing. Deletes are left pending.
 [[nodiscard]] TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer);
 
 [[nodiscard]] std::string two_way_report_to_json(const TwoWayReport& report);

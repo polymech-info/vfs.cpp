@@ -24,12 +24,16 @@ enum class Action {
     Deferred
 };
 
+/// `mtime` is Unix nanoseconds. `resolution_ns` is the precision that backend
+/// reported. Zero means the stored nanoseconds are exact. A later run compares
+/// each side with its own archived observation, not with the other side.
 struct Observation {
     std::uint64_t size = 0;
     std::int64_t mtime = 0;
     bool size_known = false;
     bool mtime_known = false;
     EntryKind kind = EntryKind::Other;
+    std::uint32_t resolution_ns = 0;
 };
 
 struct ArchiveEntry {
@@ -51,6 +55,16 @@ struct SyncDecision {
     bool assumed_equal = false;
 };
 
+/// Live file against the observation stored for that same side. Size and
+/// nanoseconds must match exactly. Timestamp precision is not a tolerance.
+Comparison compare_observation(const Observation& live, const Observation& archived);
+
+/// Two copies that have no shared archive yet. A size mismatch is a real
+/// difference. The same size with different timestamps is unknown: the
+/// caller reads the bytes instead of treating the clock gap as a conflict.
+Comparison compare_replicas(const Observation& left, const Observation& right);
+
+/// Exact observation compare. Kept for callers that already use this name.
 Comparison compare(const Observation& left, const Observation& right);
 
 Change classify(Presence presence, const Observation* live, const Observation* archived);

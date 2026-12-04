@@ -109,6 +109,14 @@ enum class CopyWriteMode {
     Reget,
 };
 
+/// Destination observation a remote replace must still match.
+/// `mtime_ms` is Unix milliseconds. `check` is false when there is nothing to match.
+struct DestExpectation {
+    bool check = false;
+    std::uint64_t size = 0;
+    std::int64_t mtime_ms = 0;
+};
+
 /// Source times taken before a transfer. Access time is not kept.
 /// Append leaves the destination modification time as now.
 struct FileTimes {
@@ -128,7 +136,8 @@ struct FileTimes {
     ByteProgress on_progress = {},
     CancelCheck cancel = {},
     CopyWriteMode write_mode = CopyWriteMode::Replace,
-    bool verify = false);
+    bool verify = false,
+    DestExpectation expect = {});
 /// Delete one file. A directory is removed only when `recursive` is set.
 /// Missing path is success. The caller decides recursion; a directory stat does not.
 [[nodiscard]] Result<void> remove_uri(std::string_view uri, bool recursive = false);

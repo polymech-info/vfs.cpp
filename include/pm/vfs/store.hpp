@@ -153,6 +153,21 @@ struct MaterializeResult {
     return out;
 }
 
+/// What a write is allowed to do to a path that may have changed since the scan.
+enum class CommitCondition {
+    Any,
+    MustNotExist,
+    MustMatchVersion,
+};
+
+/// `size` and `mtime_ms` are the destination observation from the scan.
+/// `mtime_ms` is Unix milliseconds. Used only for `MustMatchVersion`.
+struct CommitGuard {
+    CommitCondition condition = CommitCondition::Any;
+    std::uint64_t size = 0;
+    std::int64_t mtime_ms = 0;
+};
+
 class Store {
 public:
     static Store open(const std::filesystem::path& config_path,
@@ -192,7 +207,8 @@ public:
     using WriteFeed = std::function<bool(const std::function<bool(const char*, std::size_t)>&)>;
     NodeResult write_stream(const Caller& caller, std::string_view mount, std::string_view subpath,
                             std::uint64_t size, WriteFeed feed,
-                            const OperationContext& ctx = {}) const;
+                            const OperationContext& ctx = {},
+                            CommitGuard guard = {}) const;
     /// Create an empty file if missing, or bump mtime on an existing file or
     /// directory. Never truncates existing file contents. Exclusive create.
     NodeResult touch(const Caller& caller, std::string_view mount, std::string_view subpath,

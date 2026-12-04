@@ -2,6 +2,7 @@
 
 #include <pm/vfs/native.hpp>
 #include <pm/vfs/store.hpp>
+#include <pm/vfs/time.hpp>
 #include <pm/vfs/uri.hpp>
 
 #include <chrono>
@@ -94,10 +95,8 @@ namespace fs = std::filesystem;
     const auto written = fs::last_write_time(path, ec);
     if (ec)
         return 0;
-    const auto sys = std::chrono::system_clock::now()
-        + (written - fs::file_time_type::clock::now());
-    return static_cast<std::int64_t>(
-        std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count());
+    const auto seconds = pm::vfs::time::to_unix_seconds(pm::vfs::time::from_file_time(written));
+    return seconds.value_or(0);
 }
 
 class LocalBackend final : public pm::vfs::Backend {

@@ -164,6 +164,8 @@ struct Progress {
     std::uint64_t files_seen = 0;
     /// Full path currently being listed or transferred. Empty keeps the dest column.
     std::string current_path;
+    /// connecting, scanning, comparing, transferring, checkpointing, or complete.
+    std::string phase;
 };
 
 /// Dialog options for a copy/move/delete batch. Speed and attribute flags are

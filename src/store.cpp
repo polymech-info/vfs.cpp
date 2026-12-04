@@ -1,5 +1,6 @@
 #include "pm/vfs/store.hpp"
 #include "pm/vfs/native.hpp"
+#include "pm/vfs/time.hpp"
 
 #include "path_sanitizer.hpp"
 #include "string_utils.hpp"
@@ -244,9 +245,8 @@ std::int64_t mtime_ms(const fs::path& p) {
     std::error_code ec;
     const auto ft = fs::last_write_time(p, ec);
     if (ec) return 0;
-    const auto delta = ft - fs::file_time_type::clock::now();
-    const auto sys = std::chrono::system_clock::now() + std::chrono::duration_cast<std::chrono::system_clock::duration>(delta);
-    return std::chrono::duration_cast<std::chrono::milliseconds>(sys.time_since_epoch()).count();
+    const auto ms = pm::vfs::time::to_unix_millis(pm::vfs::time::from_file_time(ft));
+    return ms.value_or(0);
 }
 
 std::string mime_for(std::string_view name, bool is_dir) {
@@ -1495,7 +1495,8 @@ NodeResult Store::write(const Caller& caller, std::string_view mount, std::strin
 }
 
 NodeResult Store::write_stream(const Caller& caller, std::string_view mount, std::string_view subpath,
-                               std::uint64_t size, WriteFeed feed, const OperationContext& ctx) const
+                               std::uint64_t size, WriteFeed feed, const OperationContext& ctx,
+                               CommitGuard guard) const
 {
     NodeResult result;
     if (const auto stop = ctx.stop_reason(); stop != OperationContext::Stop::None) {
@@ -1538,12 +1539,30 @@ NodeResult Store::write_stream(const Caller& caller, std::string_view mount, std
         return result;
     }
     const auto leaf = NativeDir::leaf_name(resolved.rel);
+    const bool create_only = guard.condition == CommitCondition::MustNotExist;
     std::uint64_t replacing = 0;
     {
         Error ignore;
         auto existing = parent.open_file_read(leaf, ignore);
-        if (existing)
+        if (existing) {
+            if (create_only) {
+                result.error = Error::make("EEXIST", "already exists");
+                return result;
+            }
             replacing = existing.size();
+            if (guard.condition == CommitCondition::MustMatchVersion) {
+                Error jail_err;
+                const auto abs = jail(resolved.mount.root, resolved.rel, jail_err);
+                const auto written_ms = jail_err ? static_cast<std::int64_t>(-1) : mtime_ms(abs);
+                if (jail_err || replacing != guard.size || written_ms != guard.mtime_ms) {
+                    result.error = Error::make("EEXIST", "the destination changed");
+                    return result;
+                }
+            }
+        } else if (guard.condition == CommitCondition::MustMatchVersion) {
+            result.error = Error::make("EEXIST", "the destination changed");
+            return result;
+        }
     }
     QuotaHold hold;
     if (const auto qerr = check_quota(caller, resolved, size, replacing, &hold)) {
@@ -1554,7 +1573,49 @@ NodeResult Store::write_stream(const Caller& caller, std::string_view mount, std
         return ctx.stop_reason() == OperationContext::Stop::None;
     };
     std::uint64_t got = 0;
-    if (const auto werr = parent.replace_file_stream(
+    if (create_only) {
+        Error create_err;
+        auto created = parent.create_exclusive(leaf, create_err);
+        if (create_err) {
+            result.error = std::move(create_err);
+            return result;
+        }
+        Error write_err;
+        const bool fed = feed([&](const char* data, std::size_t n) {
+            std::size_t off = 0;
+            while (off < n) {
+                if (got + static_cast<std::uint64_t>(n - off) > size) {
+                    write_err = Error::make("EINVAL", "write exceeded its size");
+                    return false;
+                }
+                const auto wrote = created.write(data + off, n - off, write_err);
+                if (write_err || wrote == 0)
+                    return false;
+                off += wrote;
+                got += wrote;
+            }
+            return still();
+        });
+        created.close();
+        if (!fed || write_err || got != size) {
+            Error ignore;
+            parent.unlink(leaf);
+            result.error = write_err ? write_err : Error::make("EIO", "the copy did not finish");
+            return result;
+        }
+    } else {
+        if (guard.condition == CommitCondition::MustMatchVersion) {
+            Error ignore;
+            auto again = parent.open_file_read(leaf, ignore);
+            Error jail_err;
+            const auto abs = jail(resolved.mount.root, resolved.rel, jail_err);
+            const auto written_ms = jail_err ? static_cast<std::int64_t>(-1) : mtime_ms(abs);
+            if (!again || jail_err || again.size() != guard.size || written_ms != guard.mtime_ms) {
+                result.error = Error::make("EEXIST", "the destination changed");
+                return result;
+            }
+        }
+        if (const auto werr = parent.replace_file_stream(
             leaf,
             [&](const std::function<bool(const char*, std::size_t)>& accept) {
                 if (!feed([&](const char* data, std::size_t n) {
@@ -1571,8 +1632,9 @@ NodeResult Store::write_stream(const Caller& caller, std::string_view mount, std
                 return got == size;
             },
             still)) {
-        result.error = werr;
-        return result;
+            result.error = werr;
+            return result;
+        }
     }
     Error meta_err;
     auto abs = jail(resolved.mount.root, resolved.rel, meta_err);

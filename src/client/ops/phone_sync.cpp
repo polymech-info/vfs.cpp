@@ -153,6 +153,7 @@ std::string phone_sync_poll(std::uint64_t handle)
         {"filesSkipped", progress.files_skipped},
         {"filesTotal", progress.files_total},
         {"fileName", progress.file_name},
+        {"phase", progress.phase},
     }.dump();
 }
 

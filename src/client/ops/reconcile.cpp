@@ -1,5 +1,7 @@
 #include <pm/vfs/ops/reconcile.hpp>
 
+#include <pm/vfs/time.hpp>
+
 namespace pm::vfs::ops {
 namespace {
 
@@ -125,25 +127,46 @@ SyncDecision fresh_pair(Presence presence_a,
     if (live_a->kind != live_b->kind || live_a->kind == EntryKind::Other)
         return live_a->kind == EntryKind::Other || live_b->kind == EntryKind::Other ? deferred()
                                                                                     : conflict();
-    const Comparison now = compare(*live_a, *live_b);
-    if (now == Comparison::Unknown)
-        return deferred();
-    if (now == Comparison::Different)
-        return conflict();
-    SyncDecision out;
-    if (live_a->kind == EntryKind::Directory || !policy.verify) {
+    if (live_a->kind == EntryKind::Directory) {
+        SyncDecision out;
         out.action = Action::Record;
-        out.assumed_equal = live_a->kind != EntryKind::Directory;
-    } else {
+        return out;
+    }
+    if (live_a->kind != EntryKind::File)
+        return deferred();
+    if (live_a->size_known != live_b->size_known)
+        return deferred();
+    if (live_a->size_known && live_a->size != live_b->size)
+        return conflict();
+    if (!live_a->size_known)
+        return deferred();
+    const Comparison replicas = compare_replicas(*live_a, *live_b);
+    if (replicas == Comparison::Different)
+        return conflict();
+    if (replicas == Comparison::Unknown) {
+        if (live_a->size_known && live_b->size_known && live_a->size == live_b->size) {
+            SyncDecision out;
+            out.action = Action::Deferred;
+            out.content_check = true;
+            return out;
+        }
+        return deferred();
+    }
+    if (policy.verify) {
+        SyncDecision out;
         out.action = Action::Deferred;
         out.content_check = true;
+        return out;
     }
+    SyncDecision out;
+    out.action = Action::Record;
+    out.assumed_equal = true;
     return out;
 }
 
 } // namespace
 
-Comparison compare(const Observation& left, const Observation& right) {
+Comparison compare_observation(const Observation& left, const Observation& right) {
     if (left.kind != right.kind)
         return Comparison::Different;
     if (left.kind == EntryKind::Directory)
@@ -165,6 +188,34 @@ Comparison compare(const Observation& left, const Observation& right) {
     return comparable ? Comparison::Same : Comparison::Unknown;
 }
 
+Comparison compare_replicas(const Observation& left, const Observation& right) {
+    if (left.kind != right.kind)
+        return Comparison::Different;
+    if (left.kind == EntryKind::Directory)
+        return Comparison::Same;
+    if (left.kind != EntryKind::File)
+        return Comparison::Unknown;
+    if (!left.size_known || !right.size_known)
+        return Comparison::Unknown;
+    if (left.size != right.size)
+        return Comparison::Different;
+    pm::vfs::time::Timestamp a;
+    a.unix_ns = left.mtime;
+    a.resolution_ns = left.resolution_ns;
+    a.known = left.mtime_known;
+    pm::vfs::time::Timestamp b;
+    b.unix_ns = right.mtime;
+    b.resolution_ns = right.resolution_ns;
+    b.known = right.mtime_known;
+    if (pm::vfs::time::timestamps_compatible(a, b))
+        return Comparison::Same;
+    return Comparison::Unknown;
+}
+
+Comparison compare(const Observation& left, const Observation& right) {
+    return compare_observation(left, right);
+}
+
 Change classify(Presence presence, const Observation* live, const Observation* archived) {
     if (presence == Presence::Unknown || !archived)
         return Change::Unknown;
@@ -172,7 +223,7 @@ Change classify(Presence presence, const Observation* live, const Observation* a
         return Change::Deleted;
     if (!live)
         return Change::Unknown;
-    switch (compare(*live, *archived)) {
+    switch (compare_observation(*live, *archived)) {
     case Comparison::Same:
         return Change::Unchanged;
     case Comparison::Different:
@@ -215,6 +266,8 @@ void apply_delete_cap(std::vector<SyncDecision>& plan, int max_delete) {
 }
 
 bool reconcile_self_test(std::string& err) {
+    if (!pm::vfs::time::self_test(err))
+        return false;
     const auto file = [](std::uint64_t size, std::int64_t mtime) {
         return Observation{size, mtime, true, true, EntryKind::File};
     };
@@ -248,6 +301,24 @@ bool reconcile_self_test(std::string& err) {
     if (!check(reconcile(Presence::Present, &same, Presence::Present, &other, nullptr, policy),
                Action::Conflict, "different new files conflict"))
         return false;
+
+    const Observation shifted = file(4, 99);
+    const SyncDecision read_first =
+        reconcile(Presence::Present, &same, Presence::Present, &shifted, nullptr, policy);
+    if (!read_first.content_check || read_first.action != Action::Deferred) {
+        err = "same size and a different time is read before it is a conflict";
+        return false;
+    }
+    Observation fine = file(4, 5'123'456'789LL);
+    fine.resolution_ns = 1;
+    Observation coarse = file(4, 5'123'000'000LL);
+    coarse.resolution_ns = 1'000'000;
+    const SyncDecision rounded =
+        reconcile(Presence::Present, &fine, Presence::Present, &coarse, nullptr, policy);
+    if (rounded.action != Action::Record || !rounded.assumed_equal) {
+        err = "times that match at the coarser precision are recorded";
+        return false;
+    }
 
     Observation dir{0, 10, false, true, EntryKind::Directory};
     if (!check(reconcile(Presence::Present, &dir, Presence::Absent, nullptr, nullptr, policy),

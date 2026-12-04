@@ -7,6 +7,11 @@
 #include <pm/vfs/ops/result.hpp>
 #include <pm/vfs/ops/pair_archive.hpp>
 #include <pm/vfs/ops/reconcile.hpp>
+#include <pm/vfs/register_builtins.hpp>
+#include <pm/vfs/runtime.hpp>
+#include <pm/vfs/time.hpp>
+#include <pm/vfs/uri.hpp>
+#include <pm/node/vfs_backend.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -32,10 +37,12 @@ namespace {
 
 struct Node {
     Observation observation;
-    std::filesystem::path path;
+    std::string uri;
 };
 
 using Tree = std::map<std::string, Node>;
+
+bool same_bytes(const std::filesystem::path& left, const std::filesystem::path& right);
 
 bool is_link(const std::filesystem::path& path, const std::filesystem::file_status& status)
 {
@@ -58,6 +65,7 @@ struct Planned {
     Observation a;
     Observation b;
     bool delete_pending = false;
+    bool hold_onesided = false;
 };
 
 bool vcs_name(std::string_view name)
@@ -106,18 +114,47 @@ std::string to_generic(const std::filesystem::path& path)
     return media::path::path_to_generic_utf8(path);
 }
 
-bool prepare_root(std::string_view spec, std::filesystem::path& out, std::string& err)
+void use_backends();
+
+bool prepare_root(std::string_view spec, std::string& uri, Endpoint& endpoint, std::string& err)
 {
     if (spec.empty()) {
         err = "two-way sync takes two folders";
         return false;
     }
-    if (spec.find("://") != std::string_view::npos) {
+    const pm::vfs::Kind kind = pm::vfs::classify(spec);
+    if (kind != pm::vfs::Kind::None && kind != pm::vfs::Kind::Vfs) {
         err = "two-way sync of this location is not available yet";
         return false;
     }
+    if (kind == pm::vfs::Kind::Vfs) {
+        use_backends();
+        VfsBrowse browse;
+        if (!parse_vfs_browse(spec, browse) || browse.mount.empty() || browse.path.empty()) {
+            err = "two-way sync needs a folder";
+            return false;
+        }
+        const pm::vfs::NodeResult st = pm::vfs::default_runtime().stat(spec);
+        if (st.error) {
+            err = st.error.message.empty() ? "the folder is missing" : st.error.message;
+            return false;
+        }
+        if (st.node.type == "link" || st.node.mime == "inode/symlink") {
+            err = "a link is not followed";
+            return false;
+        }
+        if (st.node.type != "dir") {
+            err = "two-way sync needs a folder";
+            return false;
+        }
+        uri = format_vfs_browse(browse);
+        endpoint.backend = "vfs";
+        endpoint.account = browse.mount;
+        endpoint.root = browse.path;
+        return true;
+    }
     std::error_code ec;
-    out = std::filesystem::absolute(from_utf8(spec), ec);
+    std::filesystem::path out = std::filesystem::absolute(from_utf8(spec), ec);
     if (ec) {
         err = "the folder is missing";
         return false;
@@ -136,6 +173,10 @@ bool prepare_root(std::string_view spec, std::filesystem::path& out, std::string
         err = "two-way sync needs a folder";
         return false;
     }
+    uri = to_generic(out);
+    endpoint.backend = "file";
+    endpoint.account.clear();
+    endpoint.root = uri;
     return true;
 }
 
@@ -153,8 +194,12 @@ bool observe_file(const std::filesystem::path& path, const std::filesystem::file
     }
     const auto stamp = std::filesystem::last_write_time(path, ec);
     if (!ec) {
-        out.mtime_known = true;
-        out.mtime = static_cast<std::int64_t>(stamp.time_since_epoch().count());
+        const pm::vfs::time::Timestamp written = pm::vfs::time::from_file_time(stamp);
+        if (written.known) {
+            out.mtime_known = true;
+            out.mtime = written.unix_ns;
+            out.resolution_ns = written.resolution_ns;
+        }
     }
     if (out.kind == EntryKind::File) {
         const auto size = std::filesystem::file_size(path, ec);
@@ -240,83 +285,341 @@ bool crosses_link(const std::filesystem::path& root, const std::filesystem::path
 }
 
 void publish_progress(bool collecting, std::uint64_t seen, std::uint64_t done,
-                      std::uint64_t skipped, std::uint64_t total, const std::filesystem::path& path)
+                      std::uint64_t skipped, std::uint64_t total, std::string_view uri,
+                      std::string_view phase = "scanning")
 {
+    static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    static std::string last_phase;
+    const auto now = std::chrono::steady_clock::now();
+    const bool phase_changed = last_phase != phase;
+    if (!phase_changed && now - last < std::chrono::milliseconds(150))
+        return;
+    last = now;
+    last_phase = std::string(phase);
     Progress progress;
     progress.collecting = collecting;
     progress.files_seen = seen;
     progress.files_done = done;
     progress.files_skipped = skipped;
     progress.files_total = total;
-    progress.current_path = to_generic(path);
-    progress.file_name = to_generic(path.filename());
+    progress.phase = std::string(phase);
+    progress.current_path = std::string(uri);
+    const auto slash = uri.find_last_of("/\\");
+    progress.file_name = std::string(slash == std::string_view::npos ? uri : uri.substr(slash + 1));
     Queue::instance().report(progress);
 }
 
-bool scan_tree(const std::filesystem::path& root, const FilterSpec& filter, Tree& out,
+void use_backends()
+{
+    pm::vfs::ensure_transfer_backends();
+    pm::node::register_vfs_backend(pm::vfs::default_runtime());
+}
+
+bool remote_spec(std::string_view spec)
+{
+    return pm::vfs::classify(spec) != pm::vfs::Kind::None;
+}
+
+bool safe_rel(std::string_view rel)
+{
+    if (rel.empty() || rel.front() == '/' || rel.back() == '/')
+        return false;
+    std::size_t start = 0;
+    while (start <= rel.size()) {
+        const auto slash = rel.find('/', start);
+        const auto part = rel.substr(start, slash == std::string_view::npos ? std::string_view::npos : slash - start);
+        if (!media::path::is_safe_path_component(part))
+            return false;
+        if (slash == std::string_view::npos)
+            return true;
+        start = slash + 1;
+    }
+    return false;
+}
+
+std::string fold_key(std::string_view rel)
+{
+    std::string out(rel);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return out;
+}
+
+std::string join_child(std::string_view dir, std::string_view name)
+{
+    if (!media::path::is_safe_path_component(name))
+        return {};
+    if (!remote_spec(dir)) {
+        const std::filesystem::path child = from_utf8(dir) / from_utf8(name);
+        return to_generic(child);
+    }
+    std::string out(dir);
+    if (out.empty() || out.back() != '/')
+        out.push_back('/');
+    out.append(name);
+    return out;
+}
+
+void apply_listed(const pm::vfs::Node& listed, Observation& out)
+{
+    out = {};
+    if (listed.type == "link" || listed.mime == "inode/symlink") {
+        out.kind = EntryKind::Link;
+        return;
+    }
+    if (listed.type == "dir") {
+        out.kind = EntryKind::Directory;
+        out.size = 0;
+        out.size_known = true;
+        return;
+    }
+    if (!listed.type.empty() && listed.type != "file") {
+        out.kind = EntryKind::Other;
+        return;
+    }
+    out.kind = EntryKind::File;
+    if ((listed.metadata_valid & pm::vfs::META_SIZE) != 0) {
+        out.size = listed.size;
+        out.size_known = true;
+    }
+    if ((listed.metadata_valid & pm::vfs::META_MTIME) != 0) {
+        const pm::vfs::time::Timestamp written = pm::vfs::time::from_unix_millis(listed.mtime);
+        if (written.known) {
+            out.mtime = written.unix_ns;
+            out.mtime_known = true;
+            out.resolution_ns = written.resolution_ns;
+        }
+    }
+}
+
+bool fill_remote(std::string_view uri, const pm::vfs::Node& listed, Observation& out, std::string& err)
+{
+    apply_listed(listed, out);
+    if (out.kind != EntryKind::File || (out.size_known && out.mtime_known))
+        return true;
+    pm::vfs::OperationContext ctx;
+    ctx.cancelled = [] { return Queue::external_cancel().load(); };
+    const pm::vfs::NodeResult st = pm::vfs::default_runtime().stat(uri, ctx);
+    if (st.error) {
+        err = st.error.message.empty() ? "the scan did not finish" : st.error.message;
+        return false;
+    }
+    if (st.node.type.empty()) {
+        err = "the scan did not finish";
+        return false;
+    }
+    apply_listed(st.node, out);
+    if (out.kind == EntryKind::File && !out.size_known) {
+        err = "the scan did not finish";
+        return false;
+    }
+    return true;
+}
+
+struct ObservedEntry {
+    Presence presence = Presence::Unknown;
+    Observation observation;
+    std::string error;
+};
+
+ObservedEntry observe_entry(std::string_view uri)
+{
+    ObservedEntry out;
+    if (!remote_spec(uri)) {
+        const std::filesystem::path path = from_utf8(uri);
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(path, ec);
+        if (ec) {
+            if (ec == std::errc::no_such_file_or_directory) {
+                out.presence = Presence::Absent;
+                return out;
+            }
+            out.error = "the scan did not finish";
+            return out;
+        }
+        if (!std::filesystem::exists(status)) {
+            out.presence = Presence::Absent;
+            return out;
+        }
+        if (is_link(path, status)) {
+            out.presence = Presence::Present;
+            out.observation.kind = EntryKind::Link;
+            return out;
+        }
+        if (!observe_file(path, status, out.observation, out.error))
+            return out;
+        out.presence = Presence::Present;
+        return out;
+    }
+    pm::vfs::OperationContext ctx;
+    ctx.cancelled = [] { return Queue::external_cancel().load(); };
+    const pm::vfs::NodeResult st = pm::vfs::default_runtime().stat(uri, ctx);
+    if (st.error) {
+        if (st.error.code == "ENOENT") {
+            out.presence = Presence::Absent;
+            return out;
+        }
+        out.error = st.error.message.empty() ? "the scan did not finish" : st.error.message;
+        return out;
+    }
+    if (st.node.type.empty()) {
+        out.presence = Presence::Absent;
+        return out;
+    }
+    if (!fill_remote(uri, st.node, out.observation, out.error))
+        return out;
+    out.presence = Presence::Present;
+    return out;
+}
+
+bool scan_tree(const std::string& root, const FilterSpec& filter, Tree& out,
                std::uint64_t& seen, std::string& err)
 {
-    const auto walk = [&](auto&& self, const std::filesystem::path& dir, int depth) -> bool {
+    use_backends();
+    std::map<std::string, std::string> folded;
+    const auto walk = [&](auto&& self, const std::string& dir, const std::string& prefix, int depth) -> bool {
         if (depth > 64) {
             err = "the folder is nested too deep";
             return false;
         }
-        std::error_code ec;
-        std::filesystem::directory_iterator it(dir, ec);
-        if (ec) {
+        if (Queue::external_cancel().load()) {
+            err = "stopped";
+            return false;
+        }
+        pm::vfs::OperationContext ctx;
+        ctx.cancelled = [] { return Queue::external_cancel().load(); };
+        const pm::vfs::ListResult listed = pm::vfs::default_runtime().list(dir, ctx);
+        if (listed.error) {
+            err = listed.error.code == "ECANCELED" ? "stopped"
+                : (listed.error.message.empty() ? "the scan did not finish" : listed.error.message);
+            return false;
+        }
+        if (!listed.next.empty()) {
             err = "the scan did not finish";
             return false;
         }
-        const std::filesystem::directory_iterator end;
-        while (it != end) {
+        for (const pm::vfs::Node& entry : listed.entries) {
             if (Queue::external_cancel().load()) {
                 err = "stopped";
                 return false;
             }
-            const auto path = it->path();
-            const auto status = it->symlink_status(ec);
-            if (ec) {
-                err = "the scan did not finish";
+            if (!media::path::is_safe_path_component(entry.name)) {
+                err = "a file name cannot be used";
                 return false;
             }
+            const std::string uri = join_child(dir, entry.name);
+            const std::string rel = prefix.empty() ? entry.name : prefix + "/" + entry.name;
+            if (uri.empty() || !safe_rel(rel)) {
+                err = "a file name cannot be used";
+                return false;
+            }
+            const auto placed = folded.emplace(fold_key(rel), rel);
+            if (!placed.second && placed.first->second != rel) {
+                err = "a file name cannot be used";
+                return false;
+            }
+            const bool link = entry.type == "link" || entry.mime == "inode/symlink";
+            const bool directory = !link && entry.type == "dir";
             bool descend = false;
-            const std::string rel = to_generic(path.lexically_relative(root));
-            if (!rel.empty() && rel != ".") {
-                const bool link = is_link(path, status);
-                const bool directory = !link && std::filesystem::is_directory(status);
-                if (link) {
-                    if (!outside_scope(rel, false, filter)) {
-                        Node node;
-                        node.path = path;
-                        node.observation.kind = EntryKind::Link;
-                        out.emplace(rel, std::move(node));
-                    }
-                } else if (!outside_scope(rel, directory, filter)) {
+            if (link) {
+                if (!outside_scope(rel, false, filter)) {
                     Node node;
-                    node.path = path;
-                    if (!observe_file(path, status, node.observation, err))
+                    node.uri = uri;
+                    node.observation.kind = EntryKind::Link;
+                    if (!out.emplace(rel, std::move(node)).second) {
+                        err = "a file name cannot be used";
                         return false;
-                    if (node.observation.kind != EntryKind::Other)
-                        out.emplace(rel, std::move(node));
-                    const FilterChoice choice = filter_choice(rel, directory, filter);
-                    descend = directory && choice.descend;
-                } else if (directory && filter_choice(rel, true, filter).descend) {
-                    descend = true;
+                    }
                 }
-                ++seen;
-                publish_progress(true, seen, 0, 0, 0, path);
+            } else if (!outside_scope(rel, directory, filter)) {
+                Node node;
+                node.uri = uri;
+                if (!remote_spec(uri)) {
+                    std::error_code ec;
+                    const auto path = from_utf8(uri);
+                    const auto status = std::filesystem::symlink_status(path, ec);
+                    if (ec) {
+                        err = "the scan did not finish";
+                        return false;
+                    }
+                    if (is_link(path, status)) {
+                        node.observation.kind = EntryKind::Link;
+                    } else if (!observe_file(path, status, node.observation, err)) {
+                        if (err.empty())
+                            err = "the scan did not finish";
+                        return false;
+                    }
+                } else if (!fill_remote(uri, entry, node.observation, err)) {
+                    return false;
+                }
+                const EntryKind kind = node.observation.kind;
+                if (!out.emplace(rel, std::move(node)).second) {
+                    err = "a file name cannot be used";
+                    return false;
+                }
+                const bool as_dir = directory || kind == EntryKind::Directory;
+                const FilterChoice choice = filter_choice(rel, as_dir, filter);
+                descend = kind != EntryKind::Other && kind != EntryKind::Link
+                    && as_dir && choice.descend;
+            } else if (directory && filter_choice(rel, true, filter).descend) {
+                descend = true;
             }
-            if (descend && !self(self, path, depth + 1))
+            ++seen;
+            publish_progress(true, seen, 0, 0, 0, uri);
+            if (descend && !self(self, uri, rel, depth + 1))
                 return false;
-            it.increment(ec);
-            if (ec) {
-                err = "the scan did not finish";
-                return false;
-            }
         }
         return true;
     };
-    return walk(walk, root, 0);
+    return walk(walk, root, {}, 0);
+}
+
+enum class ContentVerdict { Same, Different, Unavailable };
+
+ContentVerdict read_equal(const std::filesystem::path& left, const std::filesystem::path& right)
+{
+    if (Queue::external_cancel().load())
+        return ContentVerdict::Unavailable;
+    std::ifstream a(left, std::ios::binary);
+    std::ifstream b(right, std::ios::binary);
+    if (!a || !b)
+        return ContentVerdict::Unavailable;
+    char abuf[8192];
+    char bbuf[8192];
+    for (;;) {
+        if (Queue::external_cancel().load())
+            return ContentVerdict::Unavailable;
+        a.read(abuf, sizeof abuf);
+        b.read(bbuf, sizeof bbuf);
+        const auto count = a.gcount();
+        if (count != b.gcount() || a.bad() || b.bad())
+            return ContentVerdict::Unavailable;
+        if (count > 0 && std::memcmp(abuf, bbuf, static_cast<std::size_t>(count)) != 0)
+            return ContentVerdict::Different;
+        if (a.eof() || b.eof())
+            return a.eof() && b.eof() ? ContentVerdict::Same : ContentVerdict::Different;
+        if (!a || !b)
+            return ContentVerdict::Unavailable;
+    }
+}
+
+ContentVerdict compare_content(std::string_view left, std::string_view right)
+{
+    publish_progress(false, 0, 0, 0, 0, left, "comparing");
+    if (Queue::external_cancel().load())
+        return ContentVerdict::Unavailable;
+    if (!remote_spec(left) && !remote_spec(right))
+        return read_equal(from_utf8(left), from_utf8(right));
+    use_backends();
+    pm::vfs::OperationContext ctx;
+    ctx.cancelled = [] { return Queue::external_cancel().load(); };
+    const pm::vfs::MaterializeResult a = pm::vfs::default_runtime().materialize(left, ctx);
+    const pm::vfs::MaterializeResult b = pm::vfs::default_runtime().materialize(right, ctx);
+    if (Queue::external_cancel().load() || a.error || b.error || !a.file || !b.file)
+        return ContentVerdict::Unavailable;
+    return read_equal(a.file->path, b.file->path);
 }
 
 Observation from_side(const media::fs::JournalSide& side)
@@ -326,6 +629,7 @@ Observation from_side(const media::fs::JournalSide& side)
     out.size_known = side.size_known;
     out.mtime = side.mtime;
     out.mtime_known = side.mtime_known;
+    out.resolution_ns = side.resolution_ns;
     switch (side.kind) {
     case 1:
         out.kind = EntryKind::Directory;
@@ -350,6 +654,7 @@ media::fs::JournalSide to_side(const Observation& observation)
     side.size_known = observation.size_known;
     side.mtime = observation.mtime;
     side.mtime_known = observation.mtime_known;
+    side.resolution_ns = observation.resolution_ns;
     switch (observation.kind) {
     case EntryKind::Directory:
         side.kind = 1;
@@ -437,13 +742,13 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         out.err = "two-way sync takes two folders";
         return out;
     }
-    std::filesystem::path root_a;
-    std::filesystem::path root_b;
-    if (!prepare_root(req.sources.front(), root_a, out.err) || !prepare_root(req.dest, root_b, out.err))
+    std::string root_a;
+    std::string root_b;
+    Endpoint left;
+    Endpoint right;
+    if (!prepare_root(req.sources.front(), root_a, left, out.err)
+        || !prepare_root(req.dest, root_b, right, out.err))
         return out;
-
-    Endpoint left{"file", "", to_generic(root_a)};
-    Endpoint right{"file", "", to_generic(root_b)};
     out.pair_id = pair_id(left, right);
     if (out.pair_id.empty()) {
         out.err = "a pair id could not be made";
@@ -453,8 +758,29 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         out.err = "keeping the older file is not available yet";
         return out;
     }
-    if (roots_overlap(root_a, root_b, out.err))
+    if (remote_spec(root_a) || remote_spec(root_b)) {
+        if (pm::vfs::classify(root_a) == pm::vfs::Kind::Vfs && pm::vfs::classify(root_b) == pm::vfs::Kind::Vfs) {
+            VfsBrowse left_browse;
+            VfsBrowse right_browse;
+            if (parse_vfs_browse(root_a, left_browse) && parse_vfs_browse(root_b, right_browse)
+                && left_browse.mount == right_browse.mount) {
+                const auto inside = [](std::string parent, const std::string& child) {
+                    if (parent == child)
+                        return true;
+                    if (!parent.empty() && parent.back() != '/')
+                        parent.push_back('/');
+                    return child.rfind(parent, 0) == 0;
+                };
+                if (inside(left_browse.path, right_browse.path) || inside(right_browse.path, left_browse.path)) {
+                    out.err = left_browse.path == right_browse.path ? "the folders are the same"
+                                                                    : "one folder is inside the other";
+                    return out;
+                }
+            }
+        }
+    } else if (roots_overlap(from_utf8(root_a), from_utf8(root_b), out.err)) {
         return out;
+    }
 
     std::filesystem::path config_dir;
     try {
@@ -463,7 +789,8 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         out.err = ex.what();
         return out;
     }
-    if (directory_contains(root_a, config_dir) || directory_contains(root_b, config_dir)) {
+    if ((!remote_spec(root_a) && directory_contains(from_utf8(root_a), config_dir))
+        || (!remote_spec(root_b) && directory_contains(from_utf8(root_b), config_dir))) {
         out.err = "the archive sits inside a synced folder";
         return out;
     }
@@ -507,8 +834,12 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         plan.emplace(rel, Planned{});
     for (const auto& [rel, entry] : baseline.entries) {
         const Observation stored = from_side(entry.src);
-        if (stored.kind == EntryKind::Link || outside_scope(rel, stored.kind == EntryKind::Directory, req.filter))
+        if (!safe_rel(rel) || stored.kind == EntryKind::Link
+            || outside_scope(rel, stored.kind == EntryKind::Directory, req.filter)) {
+            if (!safe_rel(rel))
+                ++out.deferred;
             continue;
+        }
         plan.emplace(rel, Planned{});
     }
 
@@ -533,15 +864,43 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         }
         const Presence presence_a = item.have_a ? Presence::Present : Presence::Absent;
         const Presence presence_b = item.have_b ? Presence::Present : Presence::Absent;
-        item.decision = reconcile(presence_a, item.have_a ? &item.a : nullptr, presence_b,
-                                  item.have_b ? &item.b : nullptr, previous, policy);
+        const bool legacy = baseline.legacy_timestamps;
+        const bool in_old = previous != nullptr;
+        if (legacy && in_old && item.have_a != item.have_b) {
+            item.decision.action = Action::Deferred;
+            item.hold_onesided = true;
+        } else if (legacy && in_old && !item.have_a && !item.have_b) {
+            item.decision.action = Action::Forget;
+        } else {
+            item.decision = reconcile(presence_a, item.have_a ? &item.a : nullptr, presence_b,
+                                      item.have_b ? &item.b : nullptr, legacy ? nullptr : previous, policy);
+        }
         if (item.decision.content_check && item.have_a && item.have_b && item.a.kind == EntryKind::File) {
-            if (same_bytes(found_a->second.path, found_b->second.path)) {
+            switch (compare_content(found_a->second.uri, found_b->second.uri)) {
+            case ContentVerdict::Same: {
+                const ObservedEntry left_now = observe_entry(found_a->second.uri);
+                const ObservedEntry right_now = observe_entry(found_b->second.uri);
+                if (left_now.presence != Presence::Present || right_now.presence != Presence::Present
+                    || compare_observation(left_now.observation, item.a) != Comparison::Same
+                    || compare_observation(right_now.observation, item.b) != Comparison::Same) {
+                    item.decision.action = Action::Deferred;
+                    item.decision.content_check = false;
+                    break;
+                }
+                item.a = left_now.observation;
+                item.b = right_now.observation;
                 item.decision.action = Action::Record;
                 item.decision.assumed_equal = false;
                 item.decision.content_check = false;
-            } else {
+                break;
+            }
+            case ContentVerdict::Different:
                 item.decision.action = Action::Conflict;
+                break;
+            case ContentVerdict::Unavailable:
+                item.decision.action = Action::Deferred;
+                item.decision.content_check = false;
+                break;
             }
         }
         item.delete_pending = item.decision.action == Action::Deferred
@@ -562,7 +921,7 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
     const int stop_after = dry_run ? 0 : checkpoint_stop_after();
     int since_checkpoint = 0;
     auto persist = [&](std::string& err) {
-        if (dry_run)
+        if (dry_run || baseline.legacy_timestamps)
             return true;
         ++since_checkpoint;
         const bool force = since_checkpoint >= 8;
@@ -585,8 +944,14 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
             ++out.conflicts;
             break;
         case Action::Deferred:
+            if (item.hold_onesided && !dry_run) {
+                const Observation live = item.have_a ? item.a : item.b;
+                archive.record(rel, to_side(live), to_side(live));
+            }
             if (item.delete_pending)
                 ++out.deletions_pending;
+            else
+                ++out.deferred;
             break;
         case Action::Forget:
             if (!dry_run)
@@ -622,12 +987,29 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
                 ++out.conflicts;
                 break;
             }
-            const std::filesystem::path dest = (to_b ? root_b : root_a) / from_utf8(rel);
-            const std::filesystem::path path_a = to_b ? source->path : dest;
-            const std::filesystem::path path_b = to_b ? dest : source->path;
+            if (!safe_rel(rel)) {
+                ++out.deferred;
+                break;
+            }
+            const std::string dest_root = to_b ? root_b : root_a;
+            std::string dest = dest_root;
+            if (!remote_spec(dest_root)) {
+                dest = to_generic(from_utf8(dest_root) / from_utf8(rel));
+                const auto relative = to_generic(from_utf8(dest).lexically_relative(from_utf8(dest_root)));
+                if (relative.empty() || relative == ".." || relative.rfind("../", 0) == 0) {
+                    ++out.conflicts;
+                    break;
+                }
+            } else {
+                if (dest.empty() || dest.back() != '/')
+                    dest.push_back('/');
+                dest.append(rel);
+            }
+            const std::string path_a = to_b ? source->uri : dest;
+            const std::string path_b = to_b ? dest : source->uri;
             const bool dest_was_absent = to_b ? !item.have_b : !item.have_a;
             const Observation planned_dest = to_b ? item.b : item.a;
-            if (crosses_link(to_b ? root_b : root_a, dest)) {
+            if (!remote_spec(dest) && crosses_link(from_utf8(dest_root), from_utf8(dest))) {
                 ++out.conflicts;
                 break;
             }
@@ -638,58 +1020,82 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
                     ++out.copied_b_to_a;
                 break;
             }
-            std::error_code fresh_ec;
-            const auto fresh_source_status = std::filesystem::symlink_status(source->path, fresh_ec);
-            Observation fresh_source;
-            std::string stat_err;
-            if (fresh_ec || is_link(source->path, fresh_source_status)
-                || !observe_file(source->path, fresh_source_status, fresh_source, stat_err)
-                || compare(fresh_source, source->observation) != Comparison::Same) {
+            const ObservedEntry fresh_source = observe_entry(source->uri);
+            if (fresh_source.presence != Presence::Present
+                || fresh_source.observation.kind == EntryKind::Link
+                || fresh_source.observation.kind == EntryKind::Other
+                || compare_observation(fresh_source.observation, source->observation) != Comparison::Same) {
+                if (fresh_source.presence == Presence::Unknown)
+                    ++out.deferred;
+                else
+                    ++out.conflicts;
+                break;
+            }
+            const ObservedEntry dest_now = observe_entry(dest);
+            if (dest_now.presence == Presence::Unknown) {
+                ++out.deferred;
+                break;
+            }
+            if (dest_now.observation.kind == EntryKind::Link || dest_now.observation.kind == EntryKind::Other) {
                 ++out.conflicts;
                 break;
             }
-            const auto dest_status = std::filesystem::symlink_status(dest, fresh_ec);
-            const bool dest_exists = !fresh_ec && std::filesystem::exists(dest_status);
-            if (is_link(dest, dest_status) || (dest_was_absent && dest_exists)) {
-                ++out.conflicts;
-                break;
-            }
-            if (!dest_was_absent) {
-                Observation fresh_dest;
-                if (fresh_ec || !dest_exists || !observe_file(dest, dest_status, fresh_dest, stat_err)
-                    || compare(fresh_dest, planned_dest) != Comparison::Same) {
+            if (dest_was_absent) {
+                if (dest_now.presence != Presence::Absent) {
                     ++out.conflicts;
                     break;
                 }
+            } else if (dest_now.presence != Presence::Present
+                || compare_observation(dest_now.observation, planned_dest) != Comparison::Same) {
+                ++out.conflicts;
+                break;
+            }
+            DestExpectation expect;
+            if (!dest_was_absent && remote_spec(dest) && planned_dest.size_known && planned_dest.mtime_known) {
+                pm::vfs::time::Timestamp written;
+                written.unix_ns = planned_dest.mtime;
+                written.resolution_ns = planned_dest.resolution_ns;
+                written.known = true;
+                const auto millis = pm::vfs::time::to_unix_millis(written);
+                if (!millis) {
+                    ++out.deferred;
+                    break;
+                }
+                expect.check = true;
+                expect.size = planned_dest.size;
+                expect.mtime_ms = *millis;
             }
             if (source->observation.kind == EntryKind::Directory) {
-                std::error_code ec;
-                std::filesystem::create_directories(dest, ec);
-                if (ec) {
+                use_backends();
+                const pm::vfs::OpResult made = pm::vfs::default_runtime().mkdir(dest);
+                if (made.error) {
                     ++out.failed;
-                    out.err = "the folder could not be created";
+                    out.err = made.error.message.empty() ? "the folder could not be created" : made.error.message;
                     break;
                 }
             } else {
-                publish_progress(false, seen, copied_n, skipped_n, copy_total, source->path);
+                publish_progress(false, seen, copied_n, skipped_n, copy_total, source->uri, "transferring");
                 const auto copied = copy_file(
-                    media::path::path_to_utf8(source->path),
-                    media::path::path_to_utf8(dest),
+                    source->uri,
+                    dest,
                     [&](std::uint64_t have, std::uint64_t total_bytes) {
                         Progress progress;
+                        progress.phase = "transferring";
                         progress.files_seen = seen;
                         progress.files_done = copied_n;
                         progress.files_skipped = skipped_n;
                         progress.files_total = copy_total;
                         progress.file_bytes = have;
                         progress.file_bytes_total = total_bytes;
-                        progress.current_path = to_generic(source->path);
-                        progress.file_name = to_generic(source->path.filename());
+                        progress.current_path = source->uri;
+                        const auto slash = source->uri.find_last_of("/\\");
+                        progress.file_name = slash == std::string::npos ? source->uri : source->uri.substr(slash + 1);
                         Queue::instance().report(progress);
                     },
                     [] { return Queue::external_cancel().load(); },
                     dest_was_absent ? CopyWriteMode::Create : CopyWriteMode::Replace,
-                    req.policy.verify_dest);
+                    req.policy.verify_dest,
+                    expect);
                 if (!copied) {
                     if (issue_code(copied.error()) == Issue::Exists) {
                         ++out.conflicts;
@@ -701,28 +1107,24 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
                     break;
                 }
             }
-            Observation now_a;
-            Observation now_b;
-            std::error_code stat_a;
-            std::error_code stat_b;
-            const auto status_a = std::filesystem::symlink_status(path_a, stat_a);
-            const auto status_b = std::filesystem::symlink_status(path_b, stat_b);
-            if (stat_a || stat_b || is_link(path_a, status_a) || is_link(path_b, status_b)
-                || !observe_file(path_a, status_a, now_a, stat_err)
-                || !observe_file(path_b, status_b, now_b, stat_err)) {
+            const ObservedEntry now_a = observe_entry(path_a);
+            const ObservedEntry now_b = observe_entry(path_b);
+            if (now_a.presence != Presence::Present || now_b.presence != Presence::Present
+                || now_a.observation.kind == EntryKind::Link || now_b.observation.kind == EntryKind::Link
+                || now_a.observation.kind == EntryKind::Other || now_b.observation.kind == EntryKind::Other) {
                 ++out.conflicts;
                 break;
             }
             if (source->observation.kind == EntryKind::File) {
-                const Observation& copied_source = to_b ? now_a : now_b;
-                const Observation& copied_dest = to_b ? now_b : now_a;
-                if (compare(copied_source, source->observation) != Comparison::Same
+                const Observation& copied_source = to_b ? now_a.observation : now_b.observation;
+                const Observation& copied_dest = to_b ? now_b.observation : now_a.observation;
+                if (compare_observation(copied_source, source->observation) != Comparison::Same
                     || !copied_dest.size_known || copied_dest.size != source->observation.size) {
                     ++out.conflicts;
                     break;
                 }
             }
-            archive.record(rel, to_side(now_a), to_side(now_b));
+            archive.record(rel, to_side(now_a.observation), to_side(now_b.observation));
             if (!persist(out.err)) {
                 ++out.failed;
                 if (out.err.empty())
@@ -736,6 +1138,10 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
             ++copied_n;
             publish_progress(false, seen, copied_n, skipped_n, copy_total, dest);
             if (stop_after > 0 && out.copied_a_to_b + out.copied_b_to_a >= stop_after) {
+                if (baseline.legacy_timestamps) {
+                    out.err = "stopped after a checkpoint";
+                    return out;
+                }
                 if (!archive.checkpoint(out.err, true)) {
                     ++out.failed;
                     out.archive_saved = false;
@@ -759,7 +1165,15 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
     if (!hold_for_test("before_archive_flush", out.pair_id, out.err))
         return out;
 
-    if (!dry_run) {
+    if (!dry_run && baseline.legacy_timestamps) {
+        if (!archive.replace_legacy(out.err)) {
+            out.archive_saved = false;
+            if (out.err.empty())
+                out.err = "the old pair archive was kept";
+            return out;
+        }
+        out.archive_saved = true;
+    } else if (!dry_run) {
         std::string flush_err;
         if (!archive.flush(flush_err)) {
             out.archive_saved = false;
@@ -768,6 +1182,8 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         }
         out.archive_saved = true;
     }
+    if (out.failed == 0 && out.conflicts == 0 && out.deferred > 0 && out.err.empty())
+        out.err = "some files were left for the next run";
     out.ok = out.failed == 0 && out.err.empty() && out.conflicts == 0;
     return out;
 }
@@ -775,7 +1191,11 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
 std::string two_way_report_to_json(const TwoWayReport& report)
 {
     const char* status = "complete";
-    if (report.failed != 0 || !report.err.empty())
+    if (report.failed != 0)
+        status = "failed";
+    else if (report.deferred != 0)
+        status = "partial";
+    else if (!report.err.empty())
         status = "failed";
     else if (report.conflicts != 0)
         status = "conflict";
@@ -790,6 +1210,7 @@ std::string two_way_report_to_json(const TwoWayReport& report)
         {"unchanged", report.unchanged},
         {"recorded", report.recorded},
         {"deletionsPending", report.deletions_pending},
+        {"deferred", report.deferred},
         {"conflicts", report.conflicts},
         {"failed", report.failed},
         {"error", report.err},
