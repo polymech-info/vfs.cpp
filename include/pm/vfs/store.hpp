@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -162,10 +163,12 @@ enum class CommitCondition {
 
 /// `size` and `mtime_ms` are the destination observation from the scan.
 /// `mtime_ms` is Unix milliseconds. Used only for `MustMatchVersion`.
+/// `apply_mtime_ms` is applied to the committed file before success returns.
 struct CommitGuard {
     CommitCondition condition = CommitCondition::Any;
     std::uint64_t size = 0;
     std::int64_t mtime_ms = 0;
+    std::optional<std::int64_t> apply_mtime_ms;
 };
 
 class Store {

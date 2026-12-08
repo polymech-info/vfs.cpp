@@ -133,6 +133,9 @@ struct OperationContext {
     std::function<bool()> cancelled;
     /// Optional byte progress for materialize / long transfers.
     std::function<void(std::uint64_t done, std::uint64_t total)> on_progress;
+    /// When set, phone/open_read may skip a remote stat (list/drive already knows).
+    std::optional<std::uint64_t> known_size;
+    std::optional<std::int64_t> known_mtime_ms;
 
     enum class Stop : std::uint8_t { None, Cancelled, Revoked };
 

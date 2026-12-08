@@ -1636,6 +1636,11 @@ NodeResult Store::write_stream(const Caller& caller, std::string_view mount, std
             return result;
         }
     }
+    // Stamp before building the result node so the returned version matches
+    // disk. Failure is best-effort: bytes are already committed (HTTP must not
+    // treat a post-commit stamp miss as "retry the whole write").
+    if (guard.apply_mtime_ms && *guard.apply_mtime_ms > 0)
+        (void)parent.set_mtime(leaf, *guard.apply_mtime_ms);
     Error meta_err;
     auto abs = jail(resolved.mount.root, resolved.rel, meta_err);
     if (!meta_err) {
