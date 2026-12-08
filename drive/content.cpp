@@ -5,6 +5,8 @@
 #include "pm/vfs/store.hpp"
 #include "pm/vfs/types.hpp"
 
+#include "fs/disk_info.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -339,6 +341,31 @@ ContentList LocalTreeContent::list(std::string_view uri)
     return out;
 }
 
+ContentDisk LocalTreeContent::disk(std::string_view uri)
+{
+    ContentDisk out;
+    std::filesystem::path path;
+    if (!resolve(uri, path, out.status))
+        return out;
+    const media::fs::DiskInfo info = media::fs::disk_info(path);
+    if (!info.ok || !info.bytes.known || info.bytes.total == 0) {
+        out.status = DriveStatus::NotConnected;
+        out.detail = info.error.empty() ? "volume capacity was not readable" : info.error;
+        return out;
+    }
+    out.status = DriveStatus::Ok;
+    out.known = true;
+    out.total = info.bytes.total;
+    out.free = info.bytes.free;
+    out.available = info.bytes.available;
+    out.used = info.bytes.used;
+    out.root = info.root;
+    out.label = info.label;
+    out.file_system = info.file_system;
+    out.kind = info.kind;
+    return out;
+}
+
 ContentStat LocalTreeContent::stat(std::string_view uri)
 {
     ContentStat out;
@@ -450,13 +477,23 @@ ContentOp LocalTreeContent::fail_op(DriveStatus status, std::string detail) cons
     return op;
 }
 
-ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, bool create_exclusive)
+ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, const ContentCommit& commit)
 {
     if (!write_layout_)
         return fail_op(DriveStatus::NotSupported, "writes disabled");
     const auto key = std::string(uri);
-    if (auto it = stages_.find(key); it != stages_.end())
+    if (auto it = stages_.find(key); it != stages_.end()) {
+        if (commit.session_id && it->second.record().session_id
+            && it->second.record().session_id != commit.session_id)
+            return fail_op(DriveStatus::Conflict, "write session");
+        if (commit.session_id && !it->second.record().session_id) {
+            std::string err;
+            if (!it->second.adopt(commit.session_id, commit.authorization_epoch, commit.expected,
+                                  commit.create_only, err))
+                return fail_op(DriveStatus::Conflict, err);
+        }
         return ok_op();
+    }
 
     std::filesystem::path path;
     DriveStatus st = DriveStatus::NotFound;
@@ -465,17 +502,36 @@ ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, bool creat
 
     std::error_code ec;
     const bool exists = std::filesystem::is_regular_file(path, ec) && !ec;
-    if (create_exclusive && exists)
+    bool create_only = commit.create_only;
+    if (create_only && exists)
         return fail_op(DriveStatus::Conflict, "exists");
-    if (!exists && !create_exclusive) {
-        // Overwrite path with no file yet — treat as create.
-        create_exclusive = true;
+    if (!exists && !create_only) {
+        // Path API may stage a missing file as a create. A handle overwrite must not.
+        if (commit.session_id || commit.expected.size_known)
+            return fail_op(DriveStatus::NotFound, "missing");
+        create_only = true;
+    }
+    if (exists && (commit.expected.size_known || commit.expected.mtime_known)) {
+        if (commit.expected.size_known) {
+            const auto sz = std::filesystem::file_size(path, ec);
+            if (ec || sz != *commit.expected.size)
+                return fail_op(DriveStatus::Conflict, "destination size changed");
+        }
+        if (commit.expected.mtime_known && commit.expected.mtime_ms) {
+            const auto mt = local_mtime_ms(path);
+            if (!mt || *mt != *commit.expected.mtime_ms)
+                return fail_op(DriveStatus::Conflict, "destination mtime changed");
+        }
     }
 
     JournalRecord seed;
     seed.uri = key;
-    seed.create_only = create_exclusive && !exists;
-    if (exists) {
+    seed.create_only = create_only && !exists;
+    seed.session_id = commit.session_id;
+    seed.authorization_epoch = commit.authorization_epoch;
+    if (exists && (commit.expected.size_known || commit.expected.mtime_known)) {
+        seed.opened = commit.expected;
+    } else if (exists) {
         const auto sz = std::filesystem::file_size(path, ec);
         if (!ec) {
             seed.opened.size = sz;
@@ -500,7 +556,7 @@ ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, bool creat
                                    std::filesystem::copy_options::overwrite_existing, ec);
         if (ec)
             return fail_op(DriveStatus::NotSupported, ec.message());
-        if (stage->record().opened.size_known && stage->record().opened.size) {
+        if (stage->record().opened.size_known) {
             if (!stage->set_size(*stage->record().opened.size, err))
                 return fail_op(DriveStatus::NotSupported, err);
         }
@@ -513,14 +569,16 @@ ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, bool creat
 ContentOp LocalTreeContent::create_file(std::string_view uri, bool exclusive)
 {
     std::lock_guard lock(write_mu_);
-    return ensure_stage_locked(uri, exclusive);
+    ContentCommit commit;
+    commit.create_only = exclusive;
+    return ensure_stage_locked(uri, commit);
 }
 
 ContentOp LocalTreeContent::write(std::string_view uri, std::uint64_t offset, const void* data,
-                                 std::size_t n)
+                                 std::size_t n, const ContentCommit& commit)
 {
     std::lock_guard lock(write_mu_);
-    auto op = ensure_stage_locked(uri, false);
+    auto op = ensure_stage_locked(uri, commit);
     if (op.status != DriveStatus::Ok)
         return op;
     auto it = stages_.find(std::string(uri));
@@ -532,10 +590,11 @@ ContentOp LocalTreeContent::write(std::string_view uri, std::uint64_t offset, co
     return ok_op();
 }
 
-ContentOp LocalTreeContent::set_size(std::string_view uri, std::uint64_t size)
+ContentOp LocalTreeContent::set_size(std::string_view uri, std::uint64_t size,
+                                     const ContentCommit& commit)
 {
     std::lock_guard lock(write_mu_);
-    auto op = ensure_stage_locked(uri, false);
+    auto op = ensure_stage_locked(uri, commit);
     if (op.status != DriveStatus::Ok)
         return op;
     auto it = stages_.find(std::string(uri));
@@ -547,7 +606,7 @@ ContentOp LocalTreeContent::set_size(std::string_view uri, std::uint64_t size)
     return ok_op();
 }
 
-ContentOp LocalTreeContent::flush(std::string_view uri)
+ContentOp LocalTreeContent::flush(std::string_view uri, const ContentCommit& commit)
 {
     std::lock_guard lock(write_mu_);
     if (!write_layout_)
@@ -556,12 +615,20 @@ ContentOp LocalTreeContent::flush(std::string_view uri)
     if (it == stages_.end())
         return fail_op(DriveStatus::NotFound, "no stage");
 
+    std::string err;
+    if (commit.session_id || commit.expected.size_known || commit.expected.mtime_known
+        || commit.create_only) {
+        if (!it->second.adopt(commit.session_id, commit.authorization_epoch, commit.expected,
+                              commit.create_only, err))
+            return fail_op(err == "write session" ? DriveStatus::Conflict : DriveStatus::NotSupported,
+                           err);
+    }
+
     std::filesystem::path path;
     DriveStatus st = DriveStatus::NotFound;
     if (!resolve(uri, path, st))
         return fail_op(st);
 
-    std::string err;
     if (!it->second.mark(WriteState::Staged, err))
         return fail_op(DriveStatus::NotSupported, err);
     if (!it->second.commit_replace(path, err)) {
@@ -775,6 +842,342 @@ RuntimeDriveContent::RuntimeDriveContent(std::shared_ptr<Runtime> runtime)
 
 RuntimeDriveContent::~RuntimeDriveContent() = default;
 
+void RuntimeDriveContent::enable_writes(const std::filesystem::path& config_dir)
+{
+    write_layout_ = DriveWriteLayout::under(config_dir);
+}
+
+ContentOp RuntimeDriveContent::ok_op() const
+{
+    ContentOp op;
+    op.status = DriveStatus::Ok;
+    return op;
+}
+
+ContentOp RuntimeDriveContent::fail_op(DriveStatus status, std::string detail) const
+{
+    ContentOp op;
+    op.status = status;
+    op.detail = std::move(detail);
+    return op;
+}
+
+bool RuntimeDriveContent::seed_stage_from_remote(WriteStage& stage, std::string_view uri,
+                                                 std::string& err)
+{
+    if (!runtime_) {
+        err = "no runtime";
+        return false;
+    }
+    // Caller already holds write_mu_; do not nest PeerGate via read().
+    PeerGate lock(uri);
+    auto opened = runtime_->open_read(uri);
+    if (opened.error) {
+        err = opened.error.message;
+        return false;
+    }
+    if (!opened.file) {
+        err = "no read stream";
+        return false;
+    }
+    std::uint64_t offset = 0;
+    std::vector<std::uint8_t> buf(1024u * 1024u);
+    for (;;) {
+        if (offset > 64ull * 1024ull * 1024ull) {
+            err = "seed exceeds 64 MiB P1 cap";
+            return false;
+        }
+        if (offset > 0 && !opened.file->seek(offset)) {
+            err = "seek failed";
+            return false;
+        }
+        pm::vfs::Error read_err;
+        const auto n = opened.file->read(buf.data(), buf.size(), read_err);
+        if (read_err) {
+            err = read_err.message;
+            return false;
+        }
+        if (n == 0)
+            break;
+        if (!stage.write_at(offset, buf.data(), n, err))
+            return false;
+        offset += n;
+        if (n < buf.size())
+            break;
+    }
+    return true;
+}
+
+ContentOp RuntimeDriveContent::ensure_stage_locked(std::string_view uri, const ContentCommit& commit)
+{
+    if (!write_layout_)
+        return fail_op(DriveStatus::NotSupported, "writes disabled");
+    if (!runtime_)
+        return fail_op(DriveStatus::NotSupported, "no runtime");
+    const auto key = std::string(uri);
+    if (auto it = stages_.find(key); it != stages_.end()) {
+        if (commit.session_id && it->second.record().session_id
+            && it->second.record().session_id != commit.session_id)
+            return fail_op(DriveStatus::Conflict, "write session");
+        if (commit.session_id && !it->second.record().session_id) {
+            std::string err;
+            if (!it->second.adopt(commit.session_id, commit.authorization_epoch, commit.expected,
+                                  commit.create_only, err))
+                return fail_op(DriveStatus::Conflict, err);
+        }
+        return ok_op();
+    }
+
+    ContentStat remote;
+    {
+        // Unlock not held across PeerGate in nested read — call without write_mu_... we hold it.
+        // Stat uses PeerGate; OK while holding write_mu_ (order: write_mu then peer is fine if
+        // readers never take write_mu).
+        PeerGate lock(uri);
+        const auto st = runtime_->stat(uri);
+        if (st.error && canonical_vfs_errno(st.error.code) != "ENOENT")
+            return fail_op(status_from_vfs(st.error), st.error.message);
+        if (!st.error) {
+            remote.ok = true;
+            remote.exists = true;
+            remote.is_dir = node_is_dir(st.node);
+            if ((st.node.metadata_valid & pm::vfs::META_SIZE) != 0) {
+                remote.size = st.node.size;
+                remote.size_known = true;
+            }
+            if ((st.node.metadata_valid & pm::vfs::META_MTIME) != 0)
+                remote.mtime_ms = st.node.mtime;
+        } else {
+            remote.ok = true;
+            remote.exists = false;
+            remote.status = DriveStatus::Ok;
+        }
+    }
+    if (remote.is_dir)
+        return fail_op(DriveStatus::NotSupported, "directory");
+    bool create_only = commit.create_only;
+    if (create_only && remote.exists)
+        return fail_op(DriveStatus::Conflict, "exists");
+    if (!remote.exists && !create_only) {
+        if (commit.session_id || commit.expected.size_known)
+            return fail_op(DriveStatus::NotFound, "missing");
+        create_only = true;
+    }
+    if (remote.exists && (commit.expected.size_known || commit.expected.mtime_known)) {
+        if (commit.expected.size_known && remote.size_known && remote.size != *commit.expected.size)
+            return fail_op(DriveStatus::Conflict, "destination size changed");
+        if (commit.expected.mtime_known && commit.expected.mtime_ms && remote.mtime_ms
+            && *remote.mtime_ms != *commit.expected.mtime_ms)
+            return fail_op(DriveStatus::Conflict, "destination mtime changed");
+    }
+
+    JournalRecord seed;
+    seed.uri = key;
+    seed.create_only = create_only && !remote.exists;
+    seed.session_id = commit.session_id;
+    seed.authorization_epoch = commit.authorization_epoch;
+    if (remote.exists && (commit.expected.size_known || commit.expected.mtime_known)) {
+        seed.opened = commit.expected;
+        if (!seed.create_only && !(seed.opened.size_known && seed.opened.mtime_known))
+            return fail_op(DriveStatus::AccessDenied, "overwrite needs size+mtime");
+    } else if (remote.exists) {
+        if (remote.size_known) {
+            seed.opened.size = remote.size;
+            seed.opened.size_known = true;
+        }
+        if (remote.mtime_ms) {
+            seed.opened.mtime_ms = *remote.mtime_ms;
+            seed.opened.mtime_known = true;
+        }
+        // Overwrite without a full opened version stays RO (capability gate).
+        if (!seed.create_only && !(seed.opened.size_known && seed.opened.mtime_known)) {
+            return fail_op(DriveStatus::AccessDenied, "overwrite needs size+mtime");
+        }
+    } else {
+        seed.opened.size = 0;
+        seed.opened.size_known = true;
+    }
+
+    std::string err;
+    auto stage = WriteStage::create(*write_layout_, std::move(seed), err);
+    if (!stage)
+        return fail_op(DriveStatus::NotSupported, err);
+    if (remote.exists) {
+        if (!seed_stage_from_remote(*stage, uri, err)) {
+            std::error_code ec;
+            std::filesystem::remove(stage->record().stage_path, ec);
+            return fail_op(DriveStatus::NotConnected, err);
+        }
+    }
+    stages_.emplace(key, std::move(*stage));
+    return ok_op();
+}
+
+ContentOp RuntimeDriveContent::create_file(std::string_view uri, bool exclusive)
+{
+    std::lock_guard lock(write_mu_);
+    ContentCommit commit;
+    commit.create_only = exclusive;
+    return ensure_stage_locked(uri, commit);
+}
+
+ContentOp RuntimeDriveContent::write(std::string_view uri, std::uint64_t offset, const void* data,
+                                     std::size_t n, const ContentCommit& commit)
+{
+    std::lock_guard lock(write_mu_);
+    auto op = ensure_stage_locked(uri, commit);
+    if (op.status != DriveStatus::Ok)
+        return op;
+    auto it = stages_.find(std::string(uri));
+    if (it == stages_.end())
+        return fail_op(DriveStatus::NotFound);
+    std::string err;
+    if (!it->second.write_at(offset, data, n, err))
+        return fail_op(DriveStatus::NotSupported, err);
+    return ok_op();
+}
+
+ContentOp RuntimeDriveContent::set_size(std::string_view uri, std::uint64_t size,
+                                        const ContentCommit& commit)
+{
+    std::lock_guard lock(write_mu_);
+    auto op = ensure_stage_locked(uri, commit);
+    if (op.status != DriveStatus::Ok)
+        return op;
+    auto it = stages_.find(std::string(uri));
+    if (it == stages_.end())
+        return fail_op(DriveStatus::NotFound);
+    std::string err;
+    if (!it->second.set_size(size, err))
+        return fail_op(DriveStatus::NotSupported, err);
+    return ok_op();
+}
+
+ContentOp RuntimeDriveContent::flush(std::string_view uri, const ContentCommit& commit)
+{
+    std::lock_guard lock(write_mu_);
+    if (!write_layout_ || !runtime_)
+        return fail_op(DriveStatus::NotSupported, "writes disabled");
+    auto it = stages_.find(std::string(uri));
+    if (it == stages_.end())
+        return fail_op(DriveStatus::NotFound, "no stage");
+
+    std::string err;
+    if (commit.session_id || commit.expected.size_known || commit.expected.mtime_known
+        || commit.create_only) {
+        if (!it->second.adopt(commit.session_id, commit.authorization_epoch, commit.expected,
+                              commit.create_only, err))
+            return fail_op(DriveStatus::Conflict, err);
+    }
+    if (!it->second.mark(WriteState::Staged, err))
+        return fail_op(DriveStatus::NotSupported, err);
+    if (!it->second.mark(WriteState::Uploading, err))
+        return fail_op(DriveStatus::NotSupported, err);
+
+    pm::vfs::WriteOptions opts;
+    opts.stage_path = it->second.record().stage_path.string();
+    opts.exclusive = it->second.record().create_only;
+    opts.overwrite = !opts.exclusive;
+    if (!opts.exclusive) {
+        if (!(it->second.record().opened.size_known && it->second.record().opened.mtime_known)) {
+            (void)it->second.mark(WriteState::Failed, err);
+            return fail_op(DriveStatus::AccessDenied, "missing opened version");
+        }
+        opts.if_size = *it->second.record().opened.size;
+        opts.if_mtime_ms = *it->second.record().opened.mtime_ms;
+    }
+
+    PeerGate gate(uri);
+    const auto written = runtime_->open_write(uri, opts, {});
+    if (written.error) {
+        const auto st = status_from_vfs(written.error);
+        if (st == DriveStatus::Conflict)
+            (void)it->second.mark(WriteState::Conflict, err);
+        else
+            (void)it->second.mark(WriteState::Failed, err);
+        return fail_op(st, written.error.message);
+    }
+    std::error_code ec;
+    std::filesystem::remove(it->second.record().stage_path, ec);
+    stages_.erase(it);
+    invalidate_streams(peer_of_uri(std::string(uri)));
+    return ok_op();
+}
+
+ContentOp RuntimeDriveContent::remove(std::string_view uri)
+{
+    std::lock_guard lock(write_mu_);
+    if (!runtime_)
+        return fail_op(DriveStatus::NotSupported);
+    const auto key = std::string(uri);
+    if (auto it = stages_.find(key); it != stages_.end()) {
+        std::error_code ec;
+        std::filesystem::remove(it->second.record().stage_path, ec);
+        stages_.erase(it);
+    }
+    PeerGate gate(uri);
+    const auto removed = runtime_->remove(uri, false);
+    if (removed.error) {
+        if (canonical_vfs_errno(removed.error.code) == "ENOENT")
+            return ok_op();
+        return fail_op(status_from_vfs(removed.error), removed.error.message);
+    }
+    invalidate_streams(peer_of_uri(key));
+    return ok_op();
+}
+
+ContentOp RuntimeDriveContent::rename(std::string_view from, std::string_view to, bool /*replace*/)
+{
+    // Flush may need write_mu_; commit first without nesting rename's lock.
+    {
+        std::lock_guard lock(write_mu_);
+        if (stages_.count(std::string(from))) {
+            // Inline flush body under the same lock (flush() also locks).
+            if (!write_layout_ || !runtime_)
+                return fail_op(DriveStatus::NotSupported, "writes disabled");
+            auto it = stages_.find(std::string(from));
+            std::string err;
+            if (!it->second.mark(WriteState::Staged, err)
+                || !it->second.mark(WriteState::Uploading, err))
+                return fail_op(DriveStatus::NotSupported, err);
+            pm::vfs::WriteOptions opts;
+            opts.stage_path = it->second.record().stage_path.string();
+            opts.exclusive = it->second.record().create_only;
+            opts.overwrite = !opts.exclusive;
+            if (!opts.exclusive) {
+                if (!(it->second.record().opened.size_known && it->second.record().opened.mtime_known))
+                    return fail_op(DriveStatus::AccessDenied, "missing opened version");
+                opts.if_size = *it->second.record().opened.size;
+                opts.if_mtime_ms = *it->second.record().opened.mtime_ms;
+            }
+            PeerGate gate(from);
+            const auto written = runtime_->open_write(from, opts, {});
+            if (written.error) {
+                const auto st = status_from_vfs(written.error);
+                (void)it->second.mark(
+                    st == DriveStatus::Conflict ? WriteState::Conflict : WriteState::Failed, err);
+                return fail_op(st, written.error.message);
+            }
+            std::error_code ec;
+            std::filesystem::remove(it->second.record().stage_path, ec);
+            stages_.erase(it);
+        }
+    }
+    if (!runtime_)
+        return fail_op(DriveStatus::NotSupported);
+    // Same peer only — Runtime relocate enforces authority match.
+    PeerGate gate(from);
+    const auto moved = runtime_->relocate(from, to);
+    if (moved.error) {
+        const auto code = canonical_vfs_errno(moved.error.code);
+        if (code == "EXDEV")
+            return fail_op(DriveStatus::NotSameDevice, moved.error.message);
+        return fail_op(status_from_vfs(moved.error), moved.error.message);
+    }
+    invalidate_streams(peer_of_uri(std::string(from)));
+    return ok_op();
+}
+
 void RuntimeDriveContent::invalidate_streams(std::string_view peer_or_empty)
 {
     if (streams_)
@@ -812,9 +1215,51 @@ ContentList RuntimeDriveContent::list(std::string_view uri)
     return out;
 }
 
+namespace {
+PhoneDiskQuery g_phone_disk_query = nullptr;
+} // namespace
+
+void set_phone_disk_query(PhoneDiskQuery fn)
+{
+    g_phone_disk_query = fn;
+}
+
+PhoneDiskQuery phone_disk_query() noexcept
+{
+    return g_phone_disk_query;
+}
+
+ContentDisk RuntimeDriveContent::disk(std::string_view uri)
+{
+    ContentDisk out;
+    if (!runtime_ || uri.empty()) {
+        out.status = DriveStatus::NotFound;
+        return out;
+    }
+    if (!g_phone_disk_query) {
+        out.status = DriveStatus::NotSupported;
+        return out;
+    }
+    PeerGate gate(uri);
+    return g_phone_disk_query(uri);
+}
+
 ContentStat RuntimeDriveContent::stat(std::string_view uri)
 {
     ContentStat out;
+    {
+        std::lock_guard lock(write_mu_);
+        const auto it = stages_.find(std::string(uri));
+        if (it != stages_.end()) {
+            out.exists = true;
+            out.is_dir = false;
+            out.size = it->second.record().size;
+            out.size_known = true;
+            out.ok = true;
+            out.status = DriveStatus::Ok;
+            return out;
+        }
+    }
     if (!runtime_) {
         out.status = DriveStatus::NotSupported;
         return out;
@@ -852,6 +1297,26 @@ ContentRead RuntimeDriveContent::read(std::string_view uri, std::uint64_t offset
         out.status = DriveStatus::Ok;
         out.eof = true;
         return out;
+    }
+    {
+        std::lock_guard lock(write_mu_);
+        const auto it = stages_.find(std::string(uri));
+        if (it != stages_.end()) {
+            std::ifstream in(it->second.record().stage_path, std::ios::binary);
+            if (!in) {
+                out.status = DriveStatus::NotFound;
+                return out;
+            }
+            in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (length > 4u * 1024u * 1024u)
+                length = 4u * 1024u * 1024u;
+            out.bytes.resize(static_cast<std::size_t>(length));
+            in.read(reinterpret_cast<char*>(out.bytes.data()), static_cast<std::streamsize>(length));
+            out.bytes.resize(static_cast<std::size_t>(in.gcount()));
+            out.eof = in.eof() || out.bytes.size() < length;
+            out.status = DriveStatus::Ok;
+            return out;
+        }
     }
     if (!runtime_ || !streams_) {
         out.status = DriveStatus::NotSupported;
@@ -962,6 +1427,17 @@ ContentStat OverlayContent::stat(std::string_view uri)
     return out;
 }
 
+ContentDisk OverlayContent::disk(std::string_view uri)
+{
+    if (local_ && local_->matches_bind(uri))
+        return local_->disk(uri);
+    if (fallback_)
+        return fallback_->disk(uri);
+    ContentDisk out;
+    out.status = DriveStatus::NotFound;
+    return out;
+}
+
 ContentRead OverlayContent::read(std::string_view uri, std::uint64_t offset,
                                  std::uint64_t length, const ContentReadHints& hints)
 {
@@ -984,30 +1460,30 @@ ContentOp OverlayContent::create_file(std::string_view uri, bool exclusive)
 }
 
 ContentOp OverlayContent::write(std::string_view uri, std::uint64_t offset, const void* data,
-                                std::size_t n)
+                                std::size_t n, const ContentCommit& commit)
 {
     if (local_ && local_->matches_bind(uri))
-        return local_->write(uri, offset, data, n);
+        return local_->write(uri, offset, data, n, commit);
     if (fallback_)
-        return fallback_->write(uri, offset, data, n);
+        return fallback_->write(uri, offset, data, n, commit);
     return {};
 }
 
-ContentOp OverlayContent::set_size(std::string_view uri, std::uint64_t size)
+ContentOp OverlayContent::set_size(std::string_view uri, std::uint64_t size, const ContentCommit& commit)
 {
     if (local_ && local_->matches_bind(uri))
-        return local_->set_size(uri, size);
+        return local_->set_size(uri, size, commit);
     if (fallback_)
-        return fallback_->set_size(uri, size);
+        return fallback_->set_size(uri, size, commit);
     return {};
 }
 
-ContentOp OverlayContent::flush(std::string_view uri)
+ContentOp OverlayContent::flush(std::string_view uri, const ContentCommit& commit)
 {
     if (local_ && local_->matches_bind(uri))
-        return local_->flush(uri);
+        return local_->flush(uri, commit);
     if (fallback_)
-        return fallback_->flush(uri);
+        return fallback_->flush(uri, commit);
     return {};
 }
 

@@ -1,12 +1,12 @@
 # Tanit Drive (WinFsp / FUSE)
 
 **Date:** 2026-12-08  
-**Status:** P0 phone letter RO. **P1 fixture letter writable** (stage→Flush/rename commit); phone mounts stay RO until capability-gated.  
+**Status:** P0 phone letter RO. **P1 fixture letter writable**; **phone Flush→commit** via `if_size`+`if_mtime` when Places `can` includes write.  
 **Gate:** `FEATURE_FUSE_DRIVE` (ON in `dev` / `release-debug`; OFF elsewhere / Store).  
 **Binary:** `tanit-drive.exe` + `tanit-cli drive start|stop|status` (same roaming profile).  
 **Mount mode:** WinFsp **disk** (`FSP_FSCTL_DISK_DEVICE_NAME`). Network FS / UNC deferred.  
 **Tests:** `test:fuse:basic`, `test:fuse:letter`, `test:fuse:live-open` (phone; `TANIT_FUSE_PEER=…`).  
-**Next:** Runtime/phone conditional commit; tray for Failed/Conflict. CMS oauth packaging stays deferred.  
+**Next:** Tray UI for Failed/Conflict (`scan_write_issues`); CMS conditional replace. Oauth packaging deferred.  
 **Verdict:** Architecture holds. **P1.0 commit identity = `if_size` + `if_mtime`** (weak vs sync clocks; overwrite only when backend supports conditional replace).  
 **Reads with:** `packages/server.cpp/docs/tanit-mesh.md`, `tanit-mesh-overview.md` §5 Places, `docs/vfs-refactor.md`, this package’s `README.md` / `docs/sync.md` (observations), WinFsp MEMFS + rclone VFS cache.
 
@@ -37,13 +37,13 @@ No SMB, WebDAV, or second pairing system. Dial, pins, tokens, and `allow_peer` s
 |---|---|
 | Shared phone folders | One letter; phones under **Devices**; each phone’s published folder mounts as children |
 | Another computer’s Tanit shares | Same letter under **Computers** |
-| CMS VFS | Same letter under **Tanit** (`home`, `models`, `software`, …) |
+| CMS VFS | Same letter under **Cloud** bindings (`home`, `models`, `software`, …) |
 
-One letter. Three roots. Offline peers keep last mount names and mark the subtree unavailable — never as empty folders that look deletable. Live `audio` / `video` mounts do not appear (`kind: folder` only).
+One letter. Catalog-driven bindings (no hardcoded facet roots). Offline peers keep last binding names and mark the subtree unavailable — never as empty folders that look deletable. Live `audio` / `video` mounts do not appear (`kind: folder` only).
 
 ### Volume layout (v1)
 
-Stable ids in the filesystem path. No reparse-point “display names” (those are not a friendly-name mechanism). Friendly aliases are a later persisted map, not P0.
+Default **by-device** preset (Places may override with `drive_path` / `mount_id` / `expose_in_drive`):
 
 ```text
 T:\
@@ -53,20 +53,20 @@ T:\
       recordings\
   Computers\
     <peer-host-id>\
-      <mount>\
-  Tanit\
+      share\
+  Cloud\
     home\
     models\
     software\
 ```
 
-| Drive path | URI |
+| Binding path (example) | URI prefix |
 |---|---|
-| `T:\Devices\phone-<id>\<mount>\<rel>` | `vfs://phone-<id>/<mount>/<rel>` |
-| `T:\Computers\<id>\<mount>\<rel>` | Same node `/v1/vfs` dial as Places (`devices.json` first). Do not revive `vfs://peer/` |
-| `T:\Tanit\<mount>\<rel>` | `vfs://<mount>/<rel>` via CMS backend |
+| `Devices/phone-<id>/<mount>` | `vfs://phone-<id>/<mount>` |
+| `Computers/<id>/share` | `vfs://<id>/share` |
+| `Cloud/<mount>` | `vfs://<mount>` |
 
-Synthetic roots (`Devices`, `Computers`, `Tanit`), peer directories, and mount boundaries are **immutable** through filesystem ops.
+Intermediate directories are synthesized from the catalog. Mount roots are **immutable** through filesystem ops. Overlapping binding paths are rejected.
 
 ### Product policy
 
@@ -140,7 +140,7 @@ A WinFsp callback must not re-resolve the whole URI on every Read. Distinguish *
 ```text
 struct DriveFileHandle {
     HandleId id;
-    MountId mount;
+    string mount_id;               // stable catalog binding id (survives path renames)
     VfsUri uri;
     ObjectIdentity object;
     ObjectVersion opened_version;   // recorded at open / first stage
@@ -151,6 +151,11 @@ struct DriveFileHandle {
     shared_ptr<WriteSession> writer;
 };
 ```
+
+Namespace is a generic catalog of bindings `{id, path, uri_prefix}` with longest whole-component
+prefix resolve and synthetic intermediate directories. Presentation layouts (by device / purpose /
+location) are presets that emit bindings — Places remains the source of truth (`drive_path`,
+`expose_in_drive`, `mount_id`). Overlapping binding paths are rejected.
 
 Multiple apps may open the same path; within one mounted instance they share staged state subject to Windows sharing rules. Do not claim multi-client Office locking across two Tanit machines unless the backend provides it.
 
@@ -341,7 +346,7 @@ Avoid one HTTP request per WinFsp `Read`. Coalesce, read-ahead, and bound concur
 | Sticky OpenedRead streams | Up to 32 / ~128 MiB budget; TTL ~90 s |
 | Concurrent ops / peer | 4 (`PeerGate`) |
 | Phone TransferGate | 8 in-flight / 8 waiters / 2 s admit |
-| Session directory list TTL | 5 min sliding |
+| Session directory list TTL | 10 s freshness + 120 s idle (indexed by_name; not sliding) |
 | WinFsp FileInfo / DirInfoTimeout | 60 s |
 | Connect timeout | 5 s |
 | Range idle timeout | 30 s |
@@ -370,7 +375,14 @@ Windows is case-insensitive; remotes may not be. Reserved names (`CON`), trailin
 
 ## 9. Capacity
 
-No truthful single free-space for phones + PCs + CMS quotas. Report a **synthetic** volume policy; enforce real backend limits on write (`STATUS_DISK_FULL` / `STATUS_FILE_TOO_LARGE`). Large reported capacity must not imply every destination has that room.
+No truthful single free-space for phones + PCs + CMS quotas when nothing answers. Prefer **real** per-mount capacity:
+
+- Local / fixture binds → commons `disk_info`
+- Phone Places → `GET /v1/vfs/disk` (same route Android already uses against the desktop)
+- Aggregate by unique peer+volume root (sum); Explorer `GetVolumeInfo` caches ~30 s
+- Fallback **synthetic 1 TiB** only when no mount reports capacity
+
+Enforce real backend limits on write (`STATUS_DISK_FULL` / `STATUS_FILE_TOO_LARGE`). Settings Devices shows the same aggregate (+ per-mount rows in the RPC payload).
 
 ---
 
@@ -387,7 +399,7 @@ Cloud Files / ProjFS, SMB export, WebDAV, MTP on this letter, live media mounts,
 Prove architecture without remote mutation risk.
 
 - [x] Optional `drive/` lib + `tanit-drive.exe` gated by `FEATURE_FUSE_DRIVE`
-- [x] Namespace: `Devices\` / `Computers\` / `Tanit\`; stable path ids; immutable synthetic roots
+- [x] Namespace: catalog bindings `{id,path,uri_prefix}`; longest-prefix resolve; synthetic dirs; default by-device preset
 - [x] Mount registry local; no peer dial on root enumerate
 - [x] Open handles (P0); mutations denied; offline → not connected; revoke invalidates handles
 - [x] `tanit-drive test basic` + `npm run test:fuse:basic`
@@ -404,8 +416,8 @@ Prove architecture without remote mutation risk.
 - [x] `test:fuse:letter` closed harness — default `--fixture` local tree; live phone via `TANIT_FUSE_FIXTURE=0`
 - [x] Path language matches `tanit-cli node ls` (`phone-…/mount`, `vfs://phone-…/mount`, `Devices/…`)
 - [x] Mount selector: `tanit-drive mount phone-…/downloads` / `--peer` / `--mount` filters Places shares on the letter
-- [x] Drive child lifecycle: named mutex + stop event; `tanit-drive stop|status`; `tanit-cli drive start|stop|status`; tray `drive` service (`exe`, disabled by default)
-- [x] Session-owned dir list cache (5m sliding TTL) + auth check on `open_cached`
+- [x] Drive child lifecycle: named mutex + stop event; `tanit-drive stop|status`; `tanit-cli drive start|stop|status`; tray `drive` service in `services.json` + Settings → Services (letter, start/stop/autostart; off by default)
+- [x] Session-owned dir list cache (10s freshness / 120s idle, indexed by_name) + auth on `open_cached` / list snapshots
 - [x] Cold-path GSbyN: parent re-list then remote stat (never invent NOT_FOUND)
 - [x] WinFsp fine op guard (dispatcher ≥2 threads); Session/PeerGate/stream mutexes — no volume-wide I/O lock
 - [x] **StartDispatcher before SetMountPoint** (WinFsp RejectIrpPriorToTransact0 / Explorer hang)
@@ -442,7 +454,7 @@ Shipped invariants:
 
 - `FSP_FSCTL_DISK_DEVICE_NAME`; `ReadOnlyVolume` only when no mount is writable; else per-mount `MountAccess`
 - Offline / unreachable → `STATUS_NETWORK_UNREACHABLE` (never `STATUS_DEVICE_NOT_CONNECTED` — that tears down the letter)
-- Synthetic volume size 1 TiB (`GetVolumeInfo`); not authoritative per backend
+- Volume size from mount `disk` queries (`disk_info` / phone `/v1/vfs/disk`); 1 TiB only as fallback when unknown
 - Catalog refresh clears Session list cache + enum snapshots; notifies Explorer for changed mounts
 - PeerGate 4 + sticky streams + whole-file Range ≤2 MiB for phone thumbs
 - Single-instance mutex + stop event (`Local\\PolyMech_tanit-drive_*`)
@@ -451,25 +463,101 @@ Deferred: WinFsp net device / UNC, name map (§8), CMS Runtime register (oauth p
 
 ### P1 — safe writable filesystem
 
-Commit policy locked (§4). Fixture letter is writable via stage→Flush/rename; phone catalog mounts remain RO.
+Commit policy locked (§4). Fixture letter is writable via stage→Flush/rename; **phone catalog mounts stay RO** until the Session/Store leftovers below are closed.
 
 - [x] Local sparse write staging + journal layout APIs (`write_stage.hpp`; under `config_dir/vfs/drive/`)
-- [x] Write state machine through `LocalTreeContent` + Session + WinFsp Create/Write/SetFileSize/Flush/Rename/Cleanup; tray still pending
-- [x] Conditional commit policy: `OpenedVersion` = size+mtime (P1.0); stronger ids later
-- [x] Exclusive create, overwrite, truncate/extend, delete (+ delete-on-close Cleanup) on fixture
-- [x] **Same-mount rename (+ replace)** on fixture — required for Office
+- [x] Write state machine through LocalTree + RuntimeDriveContent + Session + WinFsp; tray UI still pending
+- [x] Conditional commit policy: `OpenedVersion` = size+mtime (P1.0); phone `write_file` match_dest
+- [x] Exclusive create, overwrite, truncate/extend, delete (+ delete-on-close Cleanup) on fixture; phone via stage→Flush
+- [x] **Same-mount rename (+ replace)** on fixture; phone via Runtime relocate
 - [x] Cross-mount / cross-bind rename → `NotSameDevice` (never fake success via queue)
 - [ ] `Computers\<peer>\…` mounts
 - [x] Per-mount `MountAccess` on WinFsp letter (`ReadOnlyVolume` only when nothing is writable)
-- [ ] Capability gate: mounts without atomic/conditional replace stay RO for overwrite (phone today)
-- [x] Read-after-write from stage (fixture); local sharing rules still pending
+- [x] Capability gate: phone overwrite requires if_size+if_mtime; CMS stays RO for overwrite
+- [x] Read-after-write from stage; local sharing rules still pending
+- [x] `scan_write_issues` journal surface for Failed/Conflict (tray UI later)
 - [ ] Invalidate on local sync/`cp` observations
 - [ ] Tests: Excel/Word save cycle; >100 MiB random write; grant narrow with open handle; sync conflict
+
+#### Session hardening (2026-12-08 review) — landed
+
+- [x] Separate `create` vs `overwrite` grants (`HandleWriteKind`, pending-create lease; `create_file` always exclusive)
+- [x] Handle mutations bound to captured URI + authorization epoch (no path re-resolve on write/set_size/flush)
+- [x] Mount leases + revalidate before publishing list/read results; monotonic grant epochs (no ABA reset to 1)
+- [x] Indexed directory cache (`by_name`); `fetched_at` vs `last_access` (10 s freshness / 120 s idle)
+- [x] Shared immutable directory snapshots (`SessionListResult::snapshot`); `lookup_child` Found / ConfirmedMissing / CacheMiss / Expired
+- [x] Per-path cache invalidation (not wipe-all on every mutate); rename rewrites descendant handle paths
+- [x] Missing content backend → not an empty successful listing; EOF sets `eof` on handle reads
+
+#### Namespace hardening (2026-12-08 review) — landed
+
+- [x] Resolve uses registered `MountEntry::uri_prefix` via `join_uri_prefix` (not reconstructed from path spelling)
+- [x] Case-insensitive facet / peer / mount match (`find_ci`); canonical registry spelling on `ResolvedPath`
+- [x] Idempotent normalize: collapse segments → shorthand rewrite → collapse again; facet names canonicalized
+- [x] Reject `..`, embedded NUL, controls, `:` in components; reject `T:foo` (relative drive path)
+- [x] `NodeKind` (SyntheticDirectory / MountRoot / MountedContent); Session denies mutate of mount roots
+- [x] Mount selector exact `Devices` equality (not prefix); nonempty `phone-<id>` authority
+- [x] `normalize_filesystem_path` (no `vfs://` / `phone-…` rewrite) for adapter hot paths
+
+#### Namespace leftovers
+
+- [x] WinFsp callbacks call `normalize_filesystem_path` (keep CLI shorthand out of Explorer path)
+- [x] Windows Unicode case folding (`CompareStringOrdinal`) for filenames (ASCII ids use `media::strutil::ascii_fold`)
+- [ ] Case-collision policy on case-sensitive backends (reject vs stable aliases / name map §8)
+- [ ] Single encoding boundary for `%` `#` `?` / non-ASCII in `vfs://` ↔ HTTP (round-trip tests)
+- [ ] DOS device names (`CON`/`NUL`/…) hide or reversible escape in Windows adapter only
+- [ ] Trailing spaces/dots and literal `\` in remote names — reversible mapping policy
+- [ ] `ResolvedPath` holds immutable mount binding / catalog generation (not just id + epoch copy)
+- [ ] Server Store containment independent of client normalize (security boundary)
+
+#### MountRegistry hardening (2026-12-08 review) — landed
+
+- [x] `Namespace` uses `find_ci` + registered `uri_prefix` (review paste was stale)
+- [x] `reconcile()` validates catalog under one lock: exact duplicates + case-colliding names rejected; previous kept
+- [x] Registry owns monotonic local grant epochs (`alloc_epoch` / `bump_access`); no external epoch regression
+- [x] `Session::apply_catalog` delegates to `reconcile` then invalidates handles/caches only on success
+- [x] `upsert(folder_kind=false)` erases; peer_ids ASCII-fold dedupe; peer facet lists reflect offline mounts
+- [x] Shared ASCII helpers from `media::strutil` (`ascii_fold` / `equals_ascii_ci` / `starts_with_ascii_ci`)
+
+#### MountRegistry leftovers
+
+- [ ] Immutable `shared_ptr<const CatalogSnapshot>` publish for readers (optional; vector+mutex OK at current scale)
+- [ ] Restrict raw `upsert`/`erase` to tests; production catalog only via `reconcile`
+- [ ] Wire availability-only deltas to Session stream invalidation without full cache wipe
+- [ ] Regression suite: remove/re-add without epoch ABA; concurrent reconcile; malformed catalog retains prior
+
+#### Session / Store leftovers — keep phone writable off until done
+
+**Safety**
+
+- [x] Object-bound write sessions on the handle (`write_session` owns the stage; a second session conflicts)
+- [x] Pass handle-held `OpenedVersion` through Session flush → content conditional commit
+- [x] Reject stale in-flight results after catalog revoke (authorization epoch rechecked before publish)
+- [x] Node `PUT /v1/vfs/write` requires `create=1` or `if_size`+`if_mtime` (in-process `Store::write` still uses `CommitCondition::Any`)
+- [x] Directory enumeration: one snapshot per directory handle; a new Open lists again
+
+**Speed**
+
+- [x] Single-flight directory fetches (coalesce concurrent `list()` misses)
+- [ ] WinFsp enum path consume Session shared snapshot without an extra vector copy
+- [ ] Bound metadata cache memory (LRU / byte budget beyond idle TTL)
+- [ ] Negative-lookup TTL distinct from full listing freshness (2–5 s)
+
+**Robustness**
+
+- [x] Cache consistency after writes: update/invalidate parent listing size+mtime (case-insensitive path key)
+- [ ] Rename: object-identity rewrite for open streams/URIs (path-prefix rewrite is interim)
+- [ ] Preserve backend error codes on `open` / `stat` (stop flattening most failures to `NotFound`)
+- [ ] `stat` / cold open honor current list+read grants consistently
+- [ ] Overflow-safe `offset + n` already gated; keep covered in tests
+- [ ] Concurrent sync + Drive write conflict test (conditional commit must win)
 
 ### P2 — product integration
 
 - [x] Mount selector (CLI peer/folder filter); Open as drive / Disconnect (tray later)
-- [ ] Reconnect; dial-book watch; sleep/resume; occupied letter
+- [x] Occupied letter checks (`GetLogicalDrives`) in `tanit-drive`/`tanit-cli drive` + Settings Devices letter picker (`settingsDriveStatus` / `Start` / `Stop`)
+- [x] Drive / phone free space via `disk_info` + phone `/v1/vfs/disk` (Settings meter + WinFsp `GetVolumeInfo`)
+- [ ] Reconnect; dial-book watch; sleep/resume
 - [x] Catalog change notifications → Explorer (`FspFileSystemNotify*`); file CRUD notify still P1
 - [ ] Diagnostics, cache settings, failed-upload UI
 - [ ] Installer optional WinFsp component; clear “missing driver” diagnostic
@@ -513,9 +601,9 @@ Commit policy locked (§4). Fixture letter is writable via stage→Flush/rename;
 
 ### Product
 
-- [x] Opt-in mount set documented (consent = CLI peer/mount selection)
+- [x] Opt-in mount set documented (consent = CLI peer/mount selection + Settings Devices letter picker)
 - [ ] WinFsp licensing cleared for the distribution model
-- [x] Synthetic free space documented as non-authoritative (§9 + Host notes)
+- [x] Free space: real when mounts answer; synthetic 1 TiB fallback documented (§9 + Host notes)
 
 ---
 
@@ -534,7 +622,7 @@ Commit policy locked (§4). Fixture letter is writable via stage→Flush/rename;
 
 ## 14. Open code verifications
 
-Before locking P1 APIs, inspect and note results here:
+Before locking P1 APIs (and before enabling phone writable mounts), inspect and note results here. Session leftovers are tracked under §11 P1 “Session / Store leftovers”.
 
 - [ ] Node `PUT /v1/vfs/write` create-only + `if_size`/`if_mtime` atomicity under concurrent writers
 - [ ] CMS backend: atomic replace? conditional? create-exclusive?
@@ -544,5 +632,55 @@ Before locking P1 APIs, inspect and note results here:
   - **416:** not specially mapped on the client — treated as range failure → stream drop / `DriveStatus` error (not empty Ok).
 - [ ] Whether observation hooks can notify the drive of local `cp`/sync mutations
 - [ ] WinFsp commercial terms for Tanit’s license
+- [ ] Session → Store: handle `OpenedVersion` + create≠overwrite enforced on the wire (not only in Session)
+- [ ] Single-flight `Session::list` under Explorer request storms (benchmark large DCIM)
+- [ ] Namespace: redirected `uri_prefix` + double-normalize + mixed-case peer/mount regression suite green on CI
 
 Update this file when CMS Runtime lands or when commit/version identity is chosen.
+
+## 15. Packaging
+
+Yes, the sidecar architecture is in your favor. Microsoft Store does permit desktop applications to ship auxiliary executables, CLI tools, background processes and native libraries.
+
+However, WinFsp differs from your other shipped tools in one important respect: it installs a kernel-mode driver.
+
+I would keep Tanit Drive as an optional, independently executable GPL sidecar, with the main application remaining fully functional without it.
+
+### **Keep the current packaging**
+
+| Component                       | Store MSIX                    | Standalone installer |
+| ------------------------------- | ----------------------------- | -------------------- |
+| Tanit Desktop                   | Yes                           | Yes                  |
+| Tanit CLI                       | Yes                           | Yes                  |
+| `tanit-drive.exe` (GPL)         | Yes, subject to certification | Yes                  |
+| WinFsp user-mode DLL            | Subject to certification      | Yes                  |
+| WinFsp driver installation      | No                            | Yes                  |
+| Existing BSD VFS infrastructure | Yes                           | Yes                  |
+
+For the Store build, detect WinFsp at runtime and gracefully disable mounting if unavailable.
+
+### **Certification notes**
+
+I would disclose it explicitly in Partner Center:
+
+> Tanit includes an optional open-source filesystem sidecar, tanit-drive.exe, which enables users to mount folders shared by paired devices. This functionality requires an independently installed WinFsp filesystem driver. The primary application operates normally without WinFsp. The Store package does not install or modify kernel-mode drivers.
+
+Microsoft's current policy 10.2.4 still requires disclosure of third-party driver dependencies, with exceptions considered individually. Optional functionality does not explicitly exempt us from that requirement.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://learn.microsoft.com\&sz=32)
+
+Microsoft Learn
+
+
+
+### **My recommendation**
+
+- Keep the existing MSIX and billing infrastructure.
+- Publish `tanit-drive` under GPLv3.
+- Retain BSD-3-Clause for the shared libraries.
+- Offer a complete standalone installer containing WinFsp.
+- Submit the optional sidecar in the next Store release with transparent certification notes.
+
+There is no reason to redesign the architecture prematurely. If Microsoft objects, we can exclude the sidecar from the Store build using the existing feature flag.
+
+**The licensing issue looks manageable. Store approval is the only significant remaining uncertainty.**

@@ -7,9 +7,14 @@
 
 namespace pm::vfs::drive {
 
-enum class RootKind { Devices, Computers, Tanit };
-
 enum class MountAvailability { Online, Offline, Unknown };
+
+/// Catalog-driven tree node (no hardcoded Devices/Computers/Tanit facets).
+enum class NodeKind {
+    SyntheticDirectory, // intermediate path synthesized from bindings
+    MountRoot,          // registered binding root — not a remote delete/rename target
+    MountedContent,     // under a binding
+};
 
 enum class DriveStatus {
     Ok = 0,
@@ -30,31 +35,36 @@ struct MountAccess {
     bool remove = false;
     bool rename = false;
     bool set_metadata = false;
+    /// Local registry generation — owned by MountRegistry (monotonic).
     std::uint64_t grant_epoch = 1;
 };
 
-struct MountId {
-    RootKind root = RootKind::Devices;
-    std::string peer_id;   // phone-<id> / peer host id; empty for Tanit
-    std::string mount;     // mount id (dcim, home, …)
-};
-
+/// One Places/share binding published into the drive letter namespace.
 struct MountEntry {
-    MountId id;
-    std::string uri_prefix; // vfs://…
-    std::string label;      // diagnostic only; path uses stable ids
+    /// Stable internal identity (survives path/label renames).
+    std::string id;
+    /// Visible namespace path using `/` (e.g. `Pictures` or `Workshop/Drawings`).
+    std::string path;
+    /// Authoritative VFS target for the binding root.
+    std::string uri_prefix;
+    std::string label;
     MountAvailability availability = MountAvailability::Unknown;
     MountAccess access{};
-    bool folder_kind = true; // false → never published into the drive
+    bool folder_kind = true; // false → never published
 };
 
 struct ResolvedPath {
     bool ok = false;
     DriveStatus status = DriveStatus::NotFound;
-    /// Empty when the path is a synthetic root or peer directory.
-    MountId mount{};
-    std::string rel; // relative path inside the mount (forward slashes)
-    std::string uri; // full vfs:// URI when at/under a mount
+    NodeKind kind = NodeKind::MountedContent;
+    /// Empty when synthetic / unresolved.
+    std::string mount_id;
+    std::string uri_prefix;
+    /// Relative path inside the binding (forward slashes).
+    std::string rel;
+    /// Full vfs:// URI when under a mount.
+    std::string uri;
+    std::uint64_t authorization_epoch = 0;
     bool is_synthetic = false;
     bool is_dir = true;
 };
@@ -63,24 +73,9 @@ struct DirEntry {
     std::string name;
     bool is_dir = true;
     MountAvailability availability = MountAvailability::Online;
-    /// Set when the backend listed real size (including empty files).
     std::optional<std::uint64_t> size;
-    /// Unix milliseconds when known.
     std::optional<std::int64_t> mtime_ms;
 };
-
-[[nodiscard]] inline const char* root_name(RootKind k) noexcept
-{
-    switch (k) {
-    case RootKind::Devices:
-        return "Devices";
-    case RootKind::Computers:
-        return "Computers";
-    case RootKind::Tanit:
-        return "Tanit";
-    }
-    return "Devices";
-}
 
 [[nodiscard]] inline const char* status_name(DriveStatus s) noexcept
 {
@@ -103,6 +98,11 @@ struct DirEntry {
         return "conflict";
     }
     return "error";
+}
+
+[[nodiscard]] inline bool mount_id_equal(const MountEntry& a, const MountEntry& b) noexcept
+{
+    return a.id == b.id;
 }
 
 } // namespace pm::vfs::drive

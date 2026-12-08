@@ -129,6 +129,25 @@ bool WriteStage::write_at(std::uint64_t offset, const void* data, std::size_t n,
     return persist_journal(err);
 }
 
+bool WriteStage::adopt(std::uint64_t session_id, std::uint64_t authorization_epoch,
+                       const OpenedVersion& opened, bool create_only, std::string& err)
+{
+    if (session_id) {
+        if (record_.session_id && record_.session_id != session_id) {
+            err = "write session";
+            return false;
+        }
+        record_.session_id = session_id;
+    }
+    if (authorization_epoch)
+        record_.authorization_epoch = authorization_epoch;
+    if (create_only)
+        record_.create_only = true;
+    if (opened.size_known || opened.mtime_known)
+        record_.opened = opened;
+    return persist_journal(err);
+}
+
 bool WriteStage::set_size(std::uint64_t size, std::string& err)
 {
     if (record_.state == WriteState::Committed || record_.state == WriteState::Blocked) {
@@ -160,6 +179,17 @@ bool WriteStage::commit_replace(const std::filesystem::path& dest, std::string& 
     }
     std::error_code ec;
     const bool dest_exists = std::filesystem::exists(dest, ec) && !ec;
+    if (!dest_exists && !record_.create_only) {
+        const bool observed_existing = record_.opened.mtime_known
+            || (record_.opened.size_known && record_.opened.size && *record_.opened.size > 0);
+        if (observed_existing) {
+            record_.state = WriteState::Conflict;
+            record_.error = "destination disappeared";
+            (void)persist_journal(err);
+            err = record_.error;
+            return false;
+        }
+    }
     if (record_.create_only && dest_exists) {
         record_.state = WriteState::Conflict;
         record_.error = "create_only destination exists";
@@ -167,8 +197,8 @@ bool WriteStage::commit_replace(const std::filesystem::path& dest, std::string& 
         err = record_.error;
         return false;
     }
-    if (dest_exists) {
-        if (record_.opened.size_known && record_.opened.size) {
+    if (dest_exists && !record_.create_only) {
+        if (record_.opened.size_known) {
             const auto sz = std::filesystem::file_size(dest, ec);
             if (ec || sz != *record_.opened.size) {
                 record_.state = WriteState::Conflict;
@@ -240,6 +270,57 @@ bool WriteStage::commit_replace(const std::filesystem::path& dest, std::string& 
     std::filesystem::remove(journal_path_, ec);
     err.clear();
     return true;
+}
+
+std::vector<WriteIssue> scan_write_issues(const DriveWriteLayout& layout)
+{
+    std::vector<WriteIssue> out;
+    std::error_code ec;
+    if (!std::filesystem::exists(layout.journal_pending, ec) || ec)
+        return out;
+    for (std::filesystem::directory_iterator it(layout.journal_pending, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec))
+            continue;
+        std::ifstream in(it->path(), std::ios::binary);
+        if (!in)
+            continue;
+        std::string line;
+        std::getline(in, line);
+        auto has = [&](std::string_view key) {
+            return line.find(std::string(key)) != std::string::npos;
+        };
+        WriteState state = WriteState::Dirty;
+        if (has("\"conflict\""))
+            state = WriteState::Conflict;
+        else if (has("\"failed\""))
+            state = WriteState::Failed;
+        else if (has("\"blocked\""))
+            state = WriteState::Blocked;
+        else if (has("\"uploading\""))
+            state = WriteState::Uploading;
+        else
+            continue;
+        WriteIssue issue;
+        issue.state = state;
+        auto extract = [&](std::string_view key) -> std::string {
+            const auto k = std::string("\"") + std::string(key) + "\":\"";
+            const auto p = line.find(k);
+            if (p == std::string::npos)
+                return {};
+            const auto start = p + k.size();
+            const auto endp = line.find('"', start);
+            if (endp == std::string::npos)
+                return {};
+            return line.substr(start, endp - start);
+        };
+        issue.operation_id = extract("operation_id");
+        issue.uri = extract("uri");
+        issue.drive_path = extract("drive_path");
+        // error is not quoted with escapes in our minimal journal — best-effort.
+        out.push_back(std::move(issue));
+    }
+    return out;
 }
 
 bool WriteStage::persist_journal(std::string& err) const

@@ -17,20 +17,19 @@ struct CatalogLoadResult {
 };
 
 struct CatalogOptions {
-    /// Include Tanit home/models/software stubs (CMS Runtime not in letter yet).
+    /// Include Cloud home/models/software stubs (CMS Runtime not in letter yet).
     bool include_cms = true;
-    /// Include Computers\* desktop peer stubs.
+    /// Include Computers\* desktop peer stubs (by-device layout preset).
     bool include_computers = true;
-    /// When set, only this dial-book phone appears under Devices\.
+    /// When set, only this dial-book phone appears.
     std::string peer_id;
     /// When set (with or without peer_id), only this Places mount name is kept.
     std::string mount_name;
 };
 
-/// Seed registry from the Tanit profile (no network):
-/// - optional: Tanit home / models / software
-/// - `lan/phone-mounts-cache.json` when present (Places cache)
-/// - optional `lan/devices.json` peer rows with role desktop → Computers stubs
+/// Seed registry from the Tanit profile (no network). Default layout is the
+/// by-device preset (`Devices/…`, `Computers/…`, `Cloud/…`); Places rows may
+/// override with `drive_path` / `mount_id` / `expose_in_drive`.
 [[nodiscard]] CatalogLoadResult load_catalog_from_profile(
     MountRegistry& registry, const std::filesystem::path& config_dir,
     CatalogOptions options = {});

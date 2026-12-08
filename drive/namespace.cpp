@@ -1,52 +1,78 @@
 #include "pm/vfs/drive/namespace.hpp"
 
 #include "pm/vfs/uri.hpp"
+#include "string/string_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <unordered_set>
 
 namespace pm::vfs::drive {
 namespace {
 
-bool is_dot_dot(std::string_view seg)
-{
-    return seg == ".." || seg == ".";
-}
+using media::strutil::ascii_fold;
+using media::strutil::equals_ascii_ci;
+using media::strutil::starts_with_ascii_ci;
 
 void ascii_lower_inplace(std::string& s)
 {
-    for (char& ch : s) {
-        if (ch >= 'A' && ch <= 'Z')
-            ch = static_cast<char>(ch - 'A' + 'a');
-    }
+    for (char& ch : s)
+        ch = static_cast<char>(ascii_fold(static_cast<unsigned char>(ch)));
 }
 
-[[nodiscard]] bool starts_with_ci(std::string_view text, std::string_view prefix)
+[[nodiscard]] bool is_phone_authority(std::string_view seg)
 {
-    if (text.size() < prefix.size())
+    constexpr std::string_view k = "phone-";
+    if (seg.size() <= k.size() || !starts_with_ascii_ci(seg, k))
         return false;
-    for (std::size_t i = 0; i < prefix.size(); ++i) {
-        const auto a = static_cast<unsigned char>(text[i]);
-        const auto b = static_cast<unsigned char>(prefix[i]);
-        if (std::tolower(a) != std::tolower(b))
+    for (std::size_t i = k.size(); i < seg.size(); ++i) {
+        const auto c = static_cast<unsigned char>(seg[i]);
+        if (!(std::isalnum(c) || c == '-' || c == '_'))
             return false;
     }
     return true;
 }
 
-[[nodiscard]] bool is_phone_authority(std::string_view seg)
+[[nodiscard]] bool segment_valid(std::string_view seg, DriveStatus& status)
 {
-    return starts_with_ci(seg, "phone-");
+    if (seg.empty() || seg == "..") {
+        status = DriveStatus::InvalidName;
+        return false;
+    }
+    for (unsigned char c : seg) {
+        if (c == 0 || c < 0x20 || c == ':') {
+            status = DriveStatus::InvalidName;
+            return false;
+        }
+    }
+    return true;
 }
 
-[[nodiscard]] bool is_facet_root(std::string_view seg)
+[[nodiscard]] bool collapse_segments(std::string_view in, std::string& out, DriveStatus& status)
 {
-    return starts_with_ci(seg, "Devices") || starts_with_ci(seg, "Computers")
-        || starts_with_ci(seg, "Tanit");
+    out.clear();
+    status = DriveStatus::Ok;
+    std::size_t i = 0;
+    while (i < in.size()) {
+        while (i < in.size() && in[i] == '/')
+            ++i;
+        const std::size_t start = i;
+        while (i < in.size() && in[i] != '/')
+            ++i;
+        const std::string_view seg(in.data() + start, i - start);
+        if (seg.empty() || seg == ".")
+            continue;
+        if (!segment_valid(seg, status))
+            return false;
+        if (!out.empty())
+            out.push_back('/');
+        out.append(seg);
+    }
+    return true;
 }
 
-/// Map node-style / vfs:// targets onto the letter namespace before segment walk.
-void rewrite_user_location(std::string& buf)
+/// CLI / UI convenience only — expands onto the default by-device layout paths.
+void rewrite_cli_shorthand(std::string& buf)
 {
     if (buf.empty())
         return;
@@ -56,7 +82,9 @@ void rewrite_user_location(std::string& buf)
         if (!pm::vfs::parse_vfs_browse(buf, address) || address.mount.empty())
             return;
         if (is_phone_authority(address.mount)) {
-            buf = "Devices/" + address.mount;
+            std::string peer = address.mount;
+            ascii_lower_inplace(peer);
+            buf = "Devices/" + peer;
             if (!address.path.empty()) {
                 const auto slash = address.path.find('/');
                 std::string mount = slash == std::string::npos ? address.path
@@ -71,8 +99,8 @@ void rewrite_user_location(std::string& buf)
             }
             return;
         }
-        // CMS / other vfs mounts live under Tanit\ when catalog includes them.
-        buf = "Tanit/" + address.mount;
+        // Non-phone vfs:// → Cloud/<authority>[/rel] (CMS / home layout preset).
+        buf = "Cloud/" + address.mount;
         if (!address.path.empty()) {
             buf.push_back('/');
             buf.append(address.path);
@@ -81,12 +109,11 @@ void rewrite_user_location(std::string& buf)
     }
 
     const auto slash = buf.find('/');
-    const std::string_view head = slash == std::string::npos ? std::string_view(buf)
-                                                             : std::string_view(buf).substr(0, slash);
-    if (!is_phone_authority(head) || is_facet_root(head))
+    const std::string_view head =
+        slash == std::string::npos ? std::string_view(buf) : std::string_view(buf).substr(0, slash);
+    if (!is_phone_authority(head))
         return;
 
-    // phone-<id>[/<mount>[/<rel>]] — same shorthand as tanit-cli node ls.
     std::string peer(head);
     ascii_lower_inplace(peer);
     std::string rebuilt = "Devices/" + peer;
@@ -109,54 +136,76 @@ void rewrite_user_location(std::string& buf)
     buf = std::move(rebuilt);
 }
 
-} // namespace
-
-bool normalize_drive_path(std::string_view in, std::string& out, DriveStatus& status)
+[[nodiscard]] bool normalize_path_impl(std::string_view in, std::string& out, DriveStatus& status,
+                                       bool allow_cli_shorthand)
 {
     out.clear();
     status = DriveStatus::Ok;
     std::string buf;
     buf.reserve(in.size() + 16);
     for (char c : in) {
-        if (c == '\\')
-            buf.push_back('/');
-        else
-            buf.push_back(c);
+        if (static_cast<unsigned char>(c) == 0) {
+            status = DriveStatus::InvalidName;
+            return false;
+        }
+        buf.push_back(c == '\\' ? '/' : c);
     }
-    // Strip drive letter prefix if present (T:/… or T:…).
+
     if (buf.size() >= 2 && std::isalpha(static_cast<unsigned char>(buf[0])) && buf[1] == ':') {
-        buf.erase(0, 2);
+        // Windows drive letter — not a vfs:// scheme.
+        if (!(buf.size() >= 4 && starts_with_ascii_ci(buf, "vfs:"))) {
+            if (buf.size() >= 3 && buf[2] != '/' && buf[2] != '\\') {
+                status = DriveStatus::InvalidName;
+                return false;
+            }
+            buf.erase(0, 2);
+        }
     }
     while (!buf.empty() && buf.front() == '/')
         buf.erase(buf.begin());
     while (!buf.empty() && buf.back() == '/')
         buf.pop_back();
 
-    rewrite_user_location(buf);
+    // vfs:// must expand before segment validation (scheme contains ':').
+    if (allow_cli_shorthand && starts_with_ascii_ci(buf, "vfs:"))
+        rewrite_cli_shorthand(buf);
 
-    std::string normalized;
-    std::size_t i = 0;
-    while (i < buf.size()) {
-        while (i < buf.size() && buf[i] == '/')
-            ++i;
-        const std::size_t start = i;
-        while (i < buf.size() && buf[i] != '/')
-            ++i;
-        const std::string_view seg(buf.data() + start, i - start);
-        if (seg.empty())
-            continue;
-        if (seg == ".")
-            continue;
-        if (seg == "..") {
-            status = DriveStatus::InvalidName;
+    std::string collapsed;
+    if (!collapse_segments(buf, collapsed, status))
+        return false;
+
+    if (allow_cli_shorthand) {
+        // phone-… shorthand after '.' collapse so ./phone-…/mount works.
+        rewrite_cli_shorthand(collapsed);
+        std::string again;
+        if (!collapse_segments(collapsed, again, status))
             return false;
-        }
-        if (!normalized.empty())
-            normalized.push_back('/');
-        normalized.append(seg);
+        collapsed = std::move(again);
     }
-    out = std::move(normalized);
+
+    out = std::move(collapsed);
     return true;
+}
+
+[[nodiscard]] std::string rel_after_prefix(std::string_view full, std::string_view prefix)
+{
+    if (equals_ascii_ci(full, prefix))
+        return {};
+    if (full.size() <= prefix.size() || full[prefix.size()] != '/')
+        return {};
+    return std::string(full.substr(prefix.size() + 1));
+}
+
+} // namespace
+
+bool normalize_drive_path(std::string_view in, std::string& out, DriveStatus& status)
+{
+    return normalize_path_impl(in, out, status, true);
+}
+
+bool normalize_filesystem_path(std::string_view in, std::string& out, DriveStatus& status)
+{
+    return normalize_path_impl(in, out, status, false);
 }
 
 MountSelector parse_mount_selector(std::string_view raw)
@@ -174,7 +223,7 @@ MountSelector parse_mount_selector(std::string_view raw)
         return sel;
     }
 
-    // Expect Devices/<peer>[/<mount>[/<rel>]] after rewrite.
+    // Accept Devices/<peer>[/<mount>[/<rel>]] after CLI rewrite.
     std::string peer;
     std::string mount;
     std::string rel;
@@ -190,7 +239,7 @@ MountSelector parse_mount_selector(std::string_view raw)
         if (seg.empty())
             continue;
         if (part == 0) {
-            if (!starts_with_ci(seg, "Devices")) {
+            if (!equals_ascii_ci(seg, "Devices")) {
                 sel.ok = false;
                 sel.err = "expected phone-…, vfs://phone-…/…, or Devices/phone-…";
                 return sel;
@@ -225,22 +274,18 @@ Namespace::Namespace(const MountRegistry* registry)
 {
 }
 
-std::string Namespace::to_uri(const MountId& id, std::string_view rel)
+std::string Namespace::join_uri_prefix(std::string_view uri_prefix, std::string_view rel)
 {
-    std::string uri = "vfs://";
-    if (id.root == RootKind::Tanit) {
-        uri.append(id.mount);
-    } else if (!id.peer_id.empty()) {
-        uri.append(id.peer_id);
-        uri.push_back('/');
-        uri.append(id.mount);
-    } else {
-        uri.append(id.mount);
-    }
-    if (!rel.empty()) {
-        uri.push_back('/');
-        uri.append(rel);
-    }
+    std::string uri(uri_prefix);
+    while (!uri.empty() && uri.back() == '/')
+        uri.pop_back();
+    std::string_view path = rel;
+    while (!path.empty() && path.front() == '/')
+        path.remove_prefix(1);
+    if (path.empty())
+        return uri;
+    uri.push_back('/');
+    uri.append(path);
     return uri;
 }
 
@@ -254,113 +299,62 @@ ResolvedPath Namespace::resolve(std::string_view drive_path) const
     if (path.empty()) {
         r.ok = true;
         r.status = DriveStatus::Ok;
+        r.kind = NodeKind::SyntheticDirectory;
         r.is_synthetic = true;
         r.is_dir = true;
         return r;
     }
 
-    const auto slash1 = path.find('/');
-    const std::string root_s = slash1 == std::string::npos ? path : path.substr(0, slash1);
-    const std::string rest1 = slash1 == std::string::npos ? std::string{} : path.substr(slash1 + 1);
-
-    RootKind root = RootKind::Devices;
-    if (root_s == "Devices")
-        root = RootKind::Devices;
-    else if (root_s == "Computers")
-        root = RootKind::Computers;
-    else if (root_s == "Tanit")
-        root = RootKind::Tanit;
-    else {
-        r.status = DriveStatus::NotFound;
-        return r;
-    }
-
-    if (rest1.empty()) {
-        r.ok = true;
-        r.status = DriveStatus::Ok;
-        r.is_synthetic = true;
-        r.is_dir = true;
-        r.mount.root = root;
-        return r;
-    }
-
-    if (root == RootKind::Tanit) {
-        const auto slash2 = rest1.find('/');
-        const std::string mount = slash2 == std::string::npos ? rest1 : rest1.substr(0, slash2);
-        const std::string rel = slash2 == std::string::npos ? std::string{} : rest1.substr(slash2 + 1);
-        MountId id{RootKind::Tanit, {}, mount};
-        if (!registry_) {
-            r.status = DriveStatus::NotFound;
-            return r;
-        }
-        const auto entry = registry_->find(id);
-        if (!entry) {
-            r.status = DriveStatus::NotFound;
-            return r;
-        }
-        r.ok = true;
-        r.status = DriveStatus::Ok;
-        r.mount = id;
-        r.rel = rel;
-        r.uri = to_uri(id, rel);
-        r.is_dir = rel.empty();
-        if (entry->availability == MountAvailability::Offline && !rel.empty()) {
-            // Directory of the mount itself stays listable; open of children fails later.
-        }
-        return r;
-    }
-
-    // Devices / Computers: peer_id / mount / rel
-    const auto slash2 = rest1.find('/');
-    const std::string peer = slash2 == std::string::npos ? rest1 : rest1.substr(0, slash2);
-    const std::string rest2 = slash2 == std::string::npos ? std::string{} : rest1.substr(slash2 + 1);
-
-    if (rest2.empty()) {
-        if (!registry_) {
-            r.status = DriveStatus::NotFound;
-            return r;
-        }
-        const auto peers = registry_->peer_ids(root);
-        if (std::find(peers.begin(), peers.end(), peer) == peers.end()) {
-            r.status = DriveStatus::NotFound;
-            return r;
-        }
-        r.ok = true;
-        r.status = DriveStatus::Ok;
-        r.is_synthetic = true;
-        r.is_dir = true;
-        r.mount.root = root;
-        r.mount.peer_id = peer;
-        return r;
-    }
-
-    const auto slash3 = rest2.find('/');
-    const std::string mount = slash3 == std::string::npos ? rest2 : rest2.substr(0, slash3);
-    const std::string rel = slash3 == std::string::npos ? std::string{} : rest2.substr(slash3 + 1);
-    MountId id{root, peer, mount};
     if (!registry_) {
         r.status = DriveStatus::NotFound;
         return r;
     }
-    const auto entry = registry_->find(id);
-    if (!entry) {
-        r.status = DriveStatus::NotFound;
+
+    if (const auto exact = registry_->find_path(path)) {
+        r.ok = true;
+        r.status = DriveStatus::Ok;
+        r.kind = NodeKind::MountRoot;
+        r.mount_id = exact->id;
+        r.uri_prefix = exact->uri_prefix;
+        r.uri = exact->uri_prefix;
+        r.authorization_epoch = exact->access.grant_epoch;
+        r.is_dir = true;
         return r;
     }
-    r.ok = true;
-    r.status = DriveStatus::Ok;
-    r.mount = id;
-    r.rel = rel;
-    r.uri = to_uri(id, rel);
-    r.is_dir = rel.empty();
+
+    if (const auto binding = registry_->longest_prefix(path)) {
+        r.ok = true;
+        r.status = DriveStatus::Ok;
+        r.kind = NodeKind::MountedContent;
+        r.mount_id = binding->id;
+        r.uri_prefix = binding->uri_prefix;
+        r.rel = rel_after_prefix(path, binding->path);
+        r.uri = join_uri_prefix(binding->uri_prefix, r.rel);
+        r.authorization_epoch = binding->access.grant_epoch;
+        r.is_dir = false; // unknown until content stats; Session may refine
+        return r;
+    }
+
+    // Synthetic intermediate: some binding path is a strict child of @p path.
+    for (const auto& m : registry_->list()) {
+        if (path_is_strict_prefix(path, m.path)) {
+            r.ok = true;
+            r.status = DriveStatus::Ok;
+            r.kind = NodeKind::SyntheticDirectory;
+            r.is_synthetic = true;
+            r.is_dir = true;
+            return r;
+        }
+    }
+
+    r.status = DriveStatus::NotFound;
     return r;
 }
 
 std::vector<DirEntry> Namespace::list(std::string_view drive_path) const
 {
     std::vector<DirEntry> out;
-    const auto r = resolve(drive_path);
-    if (!r.ok || !registry_)
+    if (!registry_)
         return out;
 
     std::string path;
@@ -368,41 +362,63 @@ std::vector<DirEntry> Namespace::list(std::string_view drive_path) const
     if (!normalize_drive_path(drive_path, path, st))
         return out;
 
-    if (path.empty()) {
-        // Only advertise roots that currently have mounts — empty Computers/Tanit
-        // confused Explorer and offered dead CMS stubs on the letter.
-        if (!registry_->list_root(RootKind::Devices).empty())
-            out.push_back({"Devices", true, MountAvailability::Online});
-        if (!registry_->list_root(RootKind::Computers).empty())
-            out.push_back({"Computers", true, MountAvailability::Online});
-        if (!registry_->list_root(RootKind::Tanit).empty())
-            out.push_back({"Tanit", true, MountAvailability::Online});
+    const auto resolved = resolve(drive_path);
+    if (!resolved.ok)
         return out;
-    }
 
-    if (path == "Devices" || path == "Computers") {
-        const RootKind root = path == "Devices" ? RootKind::Devices : RootKind::Computers;
-        for (const auto& peer : registry_->peer_ids(root))
-            out.push_back({peer, true, MountAvailability::Online});
+    // Under a mount root or content: Session/content lists remote children.
+    if (resolved.kind == NodeKind::MountRoot || resolved.kind == NodeKind::MountedContent)
         return out;
-    }
 
-    if (path == "Tanit") {
-        for (const auto& m : registry_->list_root(RootKind::Tanit))
-            out.push_back({m.id.mount, true, m.availability});
-        return out;
-    }
-
-    // Devices/<peer> or Computers/<peer>
-    if (r.is_synthetic && !r.mount.peer_id.empty() && r.mount.mount.empty()) {
-        for (const auto& m : registry_->list_root(r.mount.root)) {
-            if (m.id.peer_id == r.mount.peer_id)
-                out.push_back({m.id.mount, true, m.availability});
+    // Volume root or synthetic directory: next path component from bindings.
+    std::unordered_set<std::string> seen;
+    for (const auto& m : registry_->list()) {
+        std::string_view rest = m.path;
+        if (!path.empty()) {
+            if (!path_is_strict_prefix(path, m.path) && !equals_ascii_ci(path, m.path))
+                continue;
+            if (equals_ascii_ci(path, m.path))
+                continue; // mount root itself — content layer lists
+            rest = m.path.substr(path.size() + 1);
         }
-        return out;
-    }
+        const auto slash = rest.find('/');
+        const std::string child =
+            slash == std::string_view::npos ? std::string(rest) : std::string(rest.substr(0, slash));
+        if (child.empty())
+            continue;
+        const auto key = std::string([&] {
+            std::string k;
+            for (unsigned char c : child)
+                k.push_back(static_cast<char>(ascii_fold(c)));
+            return k;
+        }());
+        if (!seen.insert(key).second)
+            continue;
 
-    // Under a mount: facade does not invent children — empty until Runtime is wired.
+        DirEntry d;
+        d.name = child;
+        d.is_dir = true;
+        if (slash == std::string_view::npos) {
+            d.availability = m.availability;
+        } else {
+            // Intermediate synthetic — offline only when every descendant is offline.
+            const std::string prefix = path.empty() ? child : (path + "/" + child);
+            bool any = false;
+            bool any_online = false;
+            for (const auto& o : registry_->list()) {
+                if (!(path_is_strict_prefix(prefix, o.path) || equals_ascii_ci(prefix, o.path)))
+                    continue;
+                any = true;
+                if (o.availability != MountAvailability::Offline)
+                    any_online = true;
+            }
+            d.availability = (!any || any_online) ? MountAvailability::Online
+                                                  : MountAvailability::Offline;
+        }
+        out.push_back(std::move(d));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const DirEntry& a, const DirEntry& b) { return a.name < b.name; });
     return out;
 }
 

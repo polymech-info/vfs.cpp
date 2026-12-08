@@ -19,7 +19,10 @@ function(pm_add_vfs_drive)
     "${_pm_vfs_drive_root}/drive/write_stage.cpp"
     "${_pm_vfs_drive_root}/drive/test_basic.cpp")
   target_include_directories(pm-vfs-drive
-    PUBLIC "${_pm_vfs_drive_root}/include")
+    PUBLIC "${_pm_vfs_drive_root}/include"
+    PRIVATE
+      "${_pm_vfs_drive_root}/../commons.cpp/src"
+      "${_pm_vfs_drive_root}/../commons.cpp/include")
   target_compile_features(pm-vfs-drive PUBLIC cxx_std_20)
   if(TARGET nlohmann_json::nlohmann_json)
     target_link_libraries(pm-vfs-drive PUBLIC nlohmann_json::nlohmann_json)
@@ -28,6 +31,13 @@ function(pm_add_vfs_drive)
     target_link_libraries(pm-vfs-drive PUBLIC pm-vfs-client)
   elseif(TARGET pm-vfs-lib)
     target_link_libraries(pm-vfs-drive PUBLIC pm-vfs-lib)
+  endif()
+  # disk_info() for LocalTreeContent::disk — symbol from commons when linked by host.
+  if(TARGET pm-commons-lib)
+    target_link_libraries(pm-vfs-drive PUBLIC pm-commons-lib)
+  else()
+    target_sources(pm-vfs-drive PRIVATE
+      "${_pm_vfs_drive_root}/../commons.cpp/src/fs/disk_info.cpp")
   endif()
   if(MSVC)
     target_compile_options(pm-vfs-drive PRIVATE /W3 /utf-8 /EHsc)

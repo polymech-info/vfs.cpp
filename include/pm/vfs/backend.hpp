@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,6 +34,11 @@ struct Capabilities {
 struct WriteOptions {
     bool overwrite = false;
     bool exclusive = false;
+    /// P1.0 conditional replace (`if_size` + `if_mtime`). Both or neither.
+    std::optional<std::uint64_t> if_size;
+    std::optional<std::int64_t> if_mtime_ms;
+    /// When set, stream this local stage file instead of the @c bytes argument.
+    std::string stage_path;
 };
 
 struct OpResult {

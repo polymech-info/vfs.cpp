@@ -41,10 +41,13 @@ struct CommitOptions {
 
 struct JournalRecord {
     std::string operation_id;
-    MountId mount{};
+    std::string mount_id;
     std::string uri;
     std::string drive_path;
     OpenedVersion opened{};
+    /// Handle that owns this stage. Zero means a path-API stage (tests).
+    std::uint64_t session_id = 0;
+    std::uint64_t authorization_epoch = 0;
     WriteState state = WriteState::Dirty;
     std::filesystem::path stage_path;
     std::uint64_t size = 0;
@@ -75,6 +78,9 @@ public:
     [[nodiscard]] bool write_at(std::uint64_t offset, const void* data, std::size_t n,
                                 std::string& err);
     [[nodiscard]] bool set_size(std::uint64_t size, std::string& err);
+    /// Bind this stage to the handle that opened it. A different session id conflicts.
+    [[nodiscard]] bool adopt(std::uint64_t session_id, std::uint64_t authorization_epoch,
+                             const OpenedVersion& opened, bool create_only, std::string& err);
     [[nodiscard]] bool mark(WriteState next, std::string& err);
     [[nodiscard]] bool persist_journal(std::string& err) const;
     /// Copy stage over @p dest (optional size/mtime match). Marks Committed or Conflict/Failed.
@@ -86,5 +92,17 @@ private:
 };
 
 [[nodiscard]] const char* write_state_name(WriteState s) noexcept;
+
+/// Outstanding / failed drive journals (tray / diagnostics surface).
+struct WriteIssue {
+    std::string operation_id;
+    std::string uri;
+    std::string drive_path;
+    WriteState state = WriteState::Failed;
+    std::string error;
+};
+
+/// Scan journal/pending for Conflict/Failed/Blocked/Uploading rows.
+[[nodiscard]] std::vector<WriteIssue> scan_write_issues(const DriveWriteLayout& layout);
 
 } // namespace pm::vfs::drive

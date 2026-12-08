@@ -53,6 +53,30 @@ struct ContentOp {
     std::string detail;
 };
 
+/// What a handle observed at open, carried through write/flush into the commit.
+/// `session_id` 0 keeps URI-keyed stages for the path API and tests.
+struct ContentCommit {
+    OpenedVersion expected{};
+    bool create_only = false;
+    std::uint64_t session_id = 0;
+    std::uint64_t authorization_epoch = 0;
+};
+
+/// Volume capacity for a mount URI (`disk_info` or phone `/v1/vfs/disk`).
+struct ContentDisk {
+    DriveStatus status = DriveStatus::NotSupported;
+    std::string detail;
+    std::uint64_t total = 0;
+    std::uint64_t free = 0;
+    std::uint64_t available = 0;
+    std::uint64_t used = 0;
+    std::string root;
+    std::string label;
+    std::string file_system;
+    std::string kind;
+    bool known = false;
+};
+
 /// Bytes behind a mount. Session talks to this after Namespace resolves a URI.
 /// Fixture / Runtime / CMS / phone adapters implement it. Keep WinFsp out.
 class DriveContent {
@@ -66,21 +90,33 @@ public:
     /// Drop sticky read streams (grant revoke / catalog change).
     virtual void invalidate_streams(std::string_view /*peer_or_empty*/ = {}) {}
 
+    /// Volume that contains this mount. Default NotSupported (CMS / unknown).
+    [[nodiscard]] virtual ContentDisk disk(std::string_view /*uri*/)
+    {
+        return {};
+    }
+
     /// P1 mutations — default NotSupported (phone Runtime stays RO until wired).
     [[nodiscard]] virtual ContentOp create_file(std::string_view /*uri*/, bool /*exclusive*/)
     {
         return {};
     }
     [[nodiscard]] virtual ContentOp write(std::string_view /*uri*/, std::uint64_t /*offset*/,
-                                          const void* /*data*/, std::size_t /*n*/)
+                                          const void* /*data*/, std::size_t /*n*/,
+                                          const ContentCommit& /*commit*/ = {})
     {
         return {};
     }
-    [[nodiscard]] virtual ContentOp set_size(std::string_view /*uri*/, std::uint64_t /*size*/)
+    [[nodiscard]] virtual ContentOp set_size(std::string_view /*uri*/, std::uint64_t /*size*/,
+                                             const ContentCommit& /*commit*/ = {})
     {
         return {};
     }
-    [[nodiscard]] virtual ContentOp flush(std::string_view /*uri*/) { return {}; }
+    [[nodiscard]] virtual ContentOp flush(std::string_view /*uri*/,
+                                          const ContentCommit& /*commit*/ = {})
+    {
+        return {};
+    }
     [[nodiscard]] virtual ContentOp remove(std::string_view /*uri*/) { return {}; }
     [[nodiscard]] virtual ContentOp rename(std::string_view /*from*/, std::string_view /*to*/,
                                            bool /*replace*/)
@@ -105,11 +141,13 @@ public:
     [[nodiscard]] ContentRead read(std::string_view uri, std::uint64_t offset,
                                    std::uint64_t length,
                                    const ContentReadHints& hints = {}) override;
+    [[nodiscard]] ContentDisk disk(std::string_view uri) override;
     [[nodiscard]] ContentOp create_file(std::string_view uri, bool exclusive) override;
     [[nodiscard]] ContentOp write(std::string_view uri, std::uint64_t offset, const void* data,
-                                  std::size_t n) override;
-    [[nodiscard]] ContentOp set_size(std::string_view uri, std::uint64_t size) override;
-    [[nodiscard]] ContentOp flush(std::string_view uri) override;
+                                  std::size_t n, const ContentCommit& commit = {}) override;
+    [[nodiscard]] ContentOp set_size(std::string_view uri, std::uint64_t size,
+                                     const ContentCommit& commit = {}) override;
+    [[nodiscard]] ContentOp flush(std::string_view uri, const ContentCommit& commit = {}) override;
     [[nodiscard]] ContentOp remove(std::string_view uri) override;
     [[nodiscard]] ContentOp rename(std::string_view from, std::string_view to, bool replace) override;
 
@@ -120,7 +158,7 @@ private:
     };
     [[nodiscard]] bool resolve(std::string_view uri, std::filesystem::path& out,
                                DriveStatus& status) const;
-    [[nodiscard]] ContentOp ensure_stage_locked(std::string_view uri, bool create_exclusive);
+    [[nodiscard]] ContentOp ensure_stage_locked(std::string_view uri, const ContentCommit& commit);
     [[nodiscard]] ContentOp ok_op() const;
     [[nodiscard]] ContentOp fail_op(DriveStatus status, std::string detail = {}) const;
     std::vector<Binding> binds_;
@@ -128,6 +166,12 @@ private:
     mutable std::mutex write_mu_;
     std::unordered_map<std::string, WriteStage> stages_;
 };
+
+/// Optional phone `/v1/vfs/disk` hook (installed by tanit-drive host). Keeps
+/// `phone_vfs_client` out of the portable drive library link.
+using PhoneDiskQuery = ContentDisk (*)(std::string_view uri);
+void set_phone_disk_query(PhoneDiskQuery fn);
+[[nodiscard]] PhoneDiskQuery phone_disk_query() noexcept;
 
 /// Live backends through @ref pm::vfs::Runtime (node / CMS / builtins).
 /// Holds shared ownership of Runtime so HostState destruction order is safe.
@@ -138,19 +182,39 @@ public:
     RuntimeDriveContent(const RuntimeDriveContent&) = delete;
     RuntimeDriveContent& operator=(const RuntimeDriveContent&) = delete;
 
+    /// Stage under config_dir then Flush→Runtime open_write (phone if_size+if_mtime).
+    void enable_writes(const std::filesystem::path& config_dir);
+
     [[nodiscard]] ContentList list(std::string_view uri) override;
     [[nodiscard]] ContentStat stat(std::string_view uri) override;
     [[nodiscard]] ContentRead read(std::string_view uri, std::uint64_t offset,
                                    std::uint64_t length,
                                    const ContentReadHints& hints = {}) override;
+    [[nodiscard]] ContentDisk disk(std::string_view uri) override;
 
     void invalidate_streams(std::string_view peer_or_empty = {}) override;
+    [[nodiscard]] ContentOp create_file(std::string_view uri, bool exclusive) override;
+    [[nodiscard]] ContentOp write(std::string_view uri, std::uint64_t offset, const void* data,
+                                  std::size_t n, const ContentCommit& commit = {}) override;
+    [[nodiscard]] ContentOp set_size(std::string_view uri, std::uint64_t size,
+                                     const ContentCommit& commit = {}) override;
+    [[nodiscard]] ContentOp flush(std::string_view uri, const ContentCommit& commit = {}) override;
+    [[nodiscard]] ContentOp remove(std::string_view uri) override;
+    [[nodiscard]] ContentOp rename(std::string_view from, std::string_view to, bool replace) override;
 
 private:
     struct StreamCache;
+    [[nodiscard]] ContentOp ensure_stage_locked(std::string_view uri, const ContentCommit& commit);
+    [[nodiscard]] ContentOp ok_op() const;
+    [[nodiscard]] ContentOp fail_op(DriveStatus status, std::string detail = {}) const;
+    [[nodiscard]] bool seed_stage_from_remote(WriteStage& stage, std::string_view uri,
+                                              std::string& err);
     std::shared_ptr<Runtime> runtime_;
     /// Sticky OpenedRead streams — own mutex; not covered by PeerGate alone.
     std::unique_ptr<StreamCache> streams_;
+    std::optional<DriveWriteLayout> write_layout_;
+    mutable std::mutex write_mu_;
+    std::unordered_map<std::string, WriteStage> stages_;
 };
 
 /// Fixture binds win; otherwise @p fallback (usually RuntimeDriveContent).
@@ -165,12 +229,14 @@ public:
     [[nodiscard]] ContentRead read(std::string_view uri, std::uint64_t offset,
                                    std::uint64_t length,
                                    const ContentReadHints& hints = {}) override;
+    [[nodiscard]] ContentDisk disk(std::string_view uri) override;
     void invalidate_streams(std::string_view peer_or_empty = {}) override;
     [[nodiscard]] ContentOp create_file(std::string_view uri, bool exclusive) override;
     [[nodiscard]] ContentOp write(std::string_view uri, std::uint64_t offset, const void* data,
-                                  std::size_t n) override;
-    [[nodiscard]] ContentOp set_size(std::string_view uri, std::uint64_t size) override;
-    [[nodiscard]] ContentOp flush(std::string_view uri) override;
+                                  std::size_t n, const ContentCommit& commit = {}) override;
+    [[nodiscard]] ContentOp set_size(std::string_view uri, std::uint64_t size,
+                                     const ContentCommit& commit = {}) override;
+    [[nodiscard]] ContentOp flush(std::string_view uri, const ContentCommit& commit = {}) override;
     [[nodiscard]] ContentOp remove(std::string_view uri) override;
     [[nodiscard]] ContentOp rename(std::string_view from, std::string_view to, bool replace) override;
 

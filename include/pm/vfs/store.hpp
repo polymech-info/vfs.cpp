@@ -155,6 +155,8 @@ struct MaterializeResult {
 }
 
 /// What a write is allowed to do to a path that may have changed since the scan.
+/// `Any` is for in-process `Store::write` only. The node write route refuses it:
+/// remote writers must pass `MustNotExist` or `MustMatchVersion`.
 enum class CommitCondition {
     Any,
     MustNotExist,

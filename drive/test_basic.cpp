@@ -9,12 +9,17 @@
 #include "pm/vfs/store.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace pm::vfs::drive {
@@ -37,8 +42,9 @@ MountEntry phone_mount(std::string peer, std::string mount,
                        MountAvailability avail = MountAvailability::Online)
 {
     MountEntry e;
-    e.id = {RootKind::Devices, std::move(peer), std::move(mount)};
-    e.uri_prefix = Namespace::to_uri(e.id, {});
+    e.id = peer + ":" + mount;
+    e.path = "Devices/" + peer + "/" + mount;
+    e.uri_prefix = "vfs://" + peer + "/" + mount;
     e.availability = avail;
     e.access.list = true;
     e.access.read = true;
@@ -49,8 +55,9 @@ MountEntry phone_mount(std::string peer, std::string mount,
 MountEntry cms_mount(std::string mount)
 {
     MountEntry e;
-    e.id = {RootKind::Tanit, {}, std::move(mount)};
-    e.uri_prefix = Namespace::to_uri(e.id, {});
+    e.id = "cloud:" + mount;
+    e.path = "Cloud/" + mount;
+    e.uri_prefix = "vfs://" + mount;
     e.availability = MountAvailability::Online;
     e.access.list = true;
     e.access.read = true;
@@ -61,8 +68,9 @@ MountEntry cms_mount(std::string mount)
 MountEntry peer_computer(std::string peer, std::string mount)
 {
     MountEntry e;
-    e.id = {RootKind::Computers, std::move(peer), std::move(mount)};
-    e.uri_prefix = Namespace::to_uri(e.id, {});
+    e.id = "computer:" + peer + ":" + mount;
+    e.path = "Computers/" + peer + "/" + mount;
+    e.uri_prefix = "vfs://" + peer + "/" + mount;
     e.availability = MountAvailability::Online;
     e.access.list = true;
     e.access.read = true;
@@ -103,7 +111,9 @@ BasicTestReport run_basic_tests()
 
     {
         MountEntry live;
-        live.id = {RootKind::Devices, "phone-a1b2c3d4e5f60718", "audio"};
+        live.id = "phone-a1b2c3d4e5f60718:audio";
+        live.path = "Devices/phone-a1b2c3d4e5f60718/audio";
+        live.uri_prefix = "vfs://phone-a1b2c3d4e5f60718/audio";
         live.folder_kind = false;
         session.registry().upsert(live);
         expect(checks, "skip_non_folder_kind", !session.registry().find(live.id).has_value());
@@ -113,16 +123,16 @@ BasicTestReport run_basic_tests()
         const auto top = session.names().list("");
         expect(checks, "root_has_three", top.size() == 3,
                "count=" + std::to_string(top.size()));
-        bool has_devices = false, has_computers = false, has_tanit = false;
+        bool has_devices = false, has_computers = false, has_cloud = false;
         for (const auto& e : top) {
             if (e.name == "Devices")
                 has_devices = true;
             if (e.name == "Computers")
                 has_computers = true;
-            if (e.name == "Tanit")
-                has_tanit = true;
+            if (e.name == "Cloud")
+                has_cloud = true;
         }
-        expect(checks, "root_names", has_devices && has_computers && has_tanit);
+        expect(checks, "root_names", has_devices && has_computers && has_cloud);
     }
 
     {
@@ -157,7 +167,45 @@ BasicTestReport run_basic_tests()
     }
 
     {
-        const auto r = session.names().resolve("Tanit/home/inbox/note.txt");
+        const auto lower = session.names().resolve("devices/PHONE-a1b2c3d4e5f60718/DCIM");
+        const auto mixed = session.names().resolve("Devices/phone-a1b2c3d4e5f60718/dcim");
+        expect(checks, "resolve_root_case",
+               lower.ok && mixed.ok && lower.uri == mixed.uri
+                   && lower.mount_id == "phone-a1b2c3d4e5f60718:dcim"
+                   && lower.kind == NodeKind::MountRoot,
+               lower.uri);
+        DriveStatus st = DriveStatus::Ok;
+        std::string once;
+        std::string twice;
+        expect(checks, "normalize_idempotent_dot",
+               normalize_drive_path("./phone-a1b2c3d4e5f60718/dcim", once, st)
+                   && normalize_drive_path(once, twice, st) && once == twice
+                   && once == "Devices/phone-a1b2c3d4e5f60718/dcim",
+               once);
+        expect(checks, "reject_devices_prefix",
+               !parse_mount_selector("DevicesBackup/phone-a1b2c3d4e5f60718/dcim").ok);
+        expect(checks, "reject_bare_phone", !parse_mount_selector("phone-").ok);
+        const std::string with_nul = std::string("Devices/") + std::string(1, '\0') + "x";
+        expect(checks, "reject_nul",
+               !normalize_drive_path(with_nul, once, st) && st == DriveStatus::InvalidName);
+    }
+
+    {
+        MountEntry redirected = phone_mount("phone-a1b2c3d4e5f60718", "dcim");
+        redirected.uri_prefix = "vfs://phone-a1b2c3d4e5f60718/documents/projects";
+        session.registry().upsert(redirected);
+        const auto r =
+            session.names().resolve("Devices/phone-a1b2c3d4e5f60718/dcim/report.pdf");
+        expect(checks, "resolve_uri_prefix",
+               r.ok && r.uri == "vfs://phone-a1b2c3d4e5f60718/documents/projects/report.pdf"
+                   && r.uri_prefix == redirected.uri_prefix,
+               r.uri);
+        // Restore default Places prefix for later content tests.
+        session.registry().upsert(phone_mount("phone-a1b2c3d4e5f60718", "dcim"));
+    }
+
+    {
+        const auto r = session.names().resolve("Cloud/home/inbox/note.txt");
         expect(checks, "resolve_cms_uri", r.ok && r.uri == "vfs://home/inbox/note.txt", r.uri);
     }
 
@@ -171,7 +219,10 @@ BasicTestReport run_basic_tests()
         DriveStatus st = DriveStatus::Ok;
         std::string out;
         expect(checks, "reject_dotdot",
-               !normalize_drive_path("Devices/../Tanit", out, st)
+               !normalize_drive_path("Devices/../Cloud", out, st)
+                   && st == DriveStatus::InvalidName);
+        expect(checks, "reject_colon_stream",
+               !normalize_drive_path("Devices/phone-a1b2c3d4e5f60718/dcim/a:b", out, st)
                    && st == DriveStatus::InvalidName);
     }
 
@@ -198,12 +249,10 @@ BasicTestReport run_basic_tests()
                    && h != 0);
         const auto before = session.open_handles().size();
         MountAccess ro =
-            session.registry()
-                .find({RootKind::Devices, "phone-a1b2c3d4e5f60718", "dcim"})
-                ->access;
+            session.registry().find("phone-a1b2c3d4e5f60718:dcim")->access;
         ro.read = false;
         ro.list = false;
-        session.registry().bump_grant_epoch({RootKind::Devices, "phone-a1b2c3d4e5f60718", "dcim"},
+        session.registry().bump_grant_epoch("phone-a1b2c3d4e5f60718:dcim",
                                             ro.grant_epoch + 1, ro);
         const auto dropped = session.invalidate_stale_handles();
         expect(checks, "revoke_invalidates_handle",
@@ -219,28 +268,60 @@ BasicTestReport run_basic_tests()
         expect(checks, "catalog_open_before",
                cat.open("Devices/phone-a1b2c3d4e5f60718/dcim", false, h) == DriveStatus::Ok && h != 0);
         const auto epoch_before =
-            cat.registry().find({RootKind::Devices, "phone-a1b2c3d4e5f60718", "dcim"})->access.grant_epoch;
+            cat.registry().find("phone-a1b2c3d4e5f60718:dcim")->access.grant_epoch;
         std::vector<MountEntry> next;
         next.push_back(phone_mount("phone-a1b2c3d4e5f60718", "dcim"));
         next.push_back(phone_mount("phone-bbbbbbbbbbbbbbbb", "dcim"));
         const auto applied = cat.apply_catalog(std::move(next));
         const auto epoch_after =
-            cat.registry().find({RootKind::Devices, "phone-a1b2c3d4e5f60718", "dcim"})->access.grant_epoch;
+            cat.registry().find("phone-a1b2c3d4e5f60718:dcim")->access.grant_epoch;
         expect(checks, "catalog_preserves_unchanged_epoch", epoch_after == epoch_before,
                "before=" + std::to_string(epoch_before) + " after=" + std::to_string(epoch_after));
         expect(checks, "catalog_keeps_open_handle", cat.get(h).has_value());
         expect(checks, "catalog_drops_removed_mount",
-               !cat.registry().find({RootKind::Devices, "phone-a1b2c3d4e5f60718", "pictures"}));
+               !cat.registry().find("phone-a1b2c3d4e5f60718:pictures"));
         expect(checks, "catalog_adds_peer",
-               cat.registry().find({RootKind::Devices, "phone-bbbbbbbbbbbbbbbb", "dcim"}).has_value());
+               cat.registry().find("phone-bbbbbbbbbbbbbbbb:dcim").has_value());
         (void)applied;
+
+        std::vector<MountEntry> dup;
+        dup.push_back(phone_mount("phone-aaaaaaaaaaaaaaaa", "dcim"));
+        dup.push_back(phone_mount("phone-aaaaaaaaaaaaaaaa", "DCIM"));
+        const auto rejected = cat.registry().reconcile(std::move(dup));
+        expect(checks, "catalog_rejects_case_collision",
+               !rejected.ok && cat.registry().find("phone-bbbbbbbbbbbbbbbb:dcim").has_value(),
+               rejected.err);
+
+        // Path rename keeps identity + epoch; URI change bumps generation.
+        {
+            Session rename_sess;
+            auto pics = phone_mount("phone-a1b2c3d4e5f60718", "dcim");
+            rename_sess.registry().upsert(pics);
+            const auto epoch0 =
+                rename_sess.registry().find("phone-a1b2c3d4e5f60718:dcim")->access.grant_epoch;
+            pics.path = "Pictures";
+            pics.label = "Photos";
+            rename_sess.registry().upsert(pics);
+            const auto after_rename =
+                rename_sess.registry().find("phone-a1b2c3d4e5f60718:dcim");
+            expect(checks, "rename_keeps_epoch",
+                   after_rename && after_rename->path == "Pictures"
+                       && after_rename->access.grant_epoch == epoch0);
+            pics.uri_prefix = "vfs://phone-a1b2c3d4e5f60718/camera";
+            rename_sess.registry().upsert(pics);
+            expect(checks, "uri_change_bumps_epoch",
+                   rename_sess.registry()
+                           .find("phone-a1b2c3d4e5f60718:dcim")
+                           ->access.grant_epoch
+                       != epoch0);
+        }
     }
 
     expect(checks, "enumerate_root_local", session.names().list("").size() == 3);
 
     {
         const auto a = session.names().resolve("Devices/phone-a1b2c3d4e5f60718/dcim/a.txt");
-        const auto b = session.names().resolve("Tanit/home/a.txt");
+        const auto b = session.names().resolve("Cloud/home/a.txt");
         expect(checks, "cross_root_distinct", a.ok && b.ok && a.uri != b.uri);
     }
 
@@ -260,14 +341,14 @@ BasicTestReport run_basic_tests()
         const auto phone_ls = live.list("Devices/phone-a1b2c3d4e5f60718/dcim");
         expect(checks, "content_phone_list",
                phone_ls.status == DriveStatus::Ok
-                   && std::any_of(phone_ls.entries.begin(), phone_ls.entries.end(),
+                   && std::any_of(phone_ls.entries().begin(), phone_ls.entries().end(),
                                   [](const DirEntry& e) { return e.name == "Camera"; }),
                status_name(phone_ls.status));
 
         const auto cam = live.list("Devices/phone-a1b2c3d4e5f60718/dcim/Camera");
         expect(checks, "content_phone_file_list",
                cam.status == DriveStatus::Ok
-                   && std::any_of(cam.entries.begin(), cam.entries.end(),
+                   && std::any_of(cam.entries().begin(), cam.entries().end(),
                                   [](const DirEntry& e) { return e.name == "a.jpg"; }));
 
         const auto jpg = live.read("Devices/phone-a1b2c3d4e5f60718/dcim/Camera/a.jpg", 0, 64);
@@ -275,7 +356,7 @@ BasicTestReport run_basic_tests()
                jpg.status == DriveStatus::Ok
                    && std::string(jpg.bytes.begin(), jpg.bytes.end()) == "JPEG");
 
-        const auto note = live.read("Tanit/home/inbox/note.txt", 0, 64);
+        const auto note = live.read("Cloud/home/inbox/note.txt", 0, 64);
         expect(checks, "content_cms_read",
                note.status == DriveStatus::Ok
                    && std::string(note.bytes.begin(), note.bytes.end()) == "hello-cms");
@@ -286,7 +367,7 @@ BasicTestReport run_basic_tests()
                    && std::string(nc.bytes.begin(), nc.bytes.end()) == "G0 X0");
 
         const auto offline_ls = live.list("Devices/phone-a1b2c3d4e5f60718/dcim");
-        live.registry().set_availability({RootKind::Devices, "phone-a1b2c3d4e5f60718", "dcim"},
+        live.registry().set_availability("phone-a1b2c3d4e5f60718:dcim",
                                          MountAvailability::Offline);
         const auto offline2 = live.list("Devices/phone-a1b2c3d4e5f60718/dcim");
         expect(checks, "content_offline_list", offline2.status == DriveStatus::NotConnected,
@@ -321,17 +402,14 @@ BasicTestReport run_basic_tests()
         expect(checks, "catalog_cms", loaded.cms_mounts == 3,
                std::to_string(loaded.cms_mounts));
         expect(checks, "catalog_phone_skips_audio",
-               loaded.phone_mounts == 1 && catalog.registry()
-                   .find({RootKind::Devices, "phone-deadbeefdeadbeef", "dcim"})
-                   .has_value());
+               loaded.phone_mounts == 1
+                   && catalog.registry().find("phone-deadbeefdeadbeef:dcim").has_value());
         expect(checks, "catalog_computer",
                loaded.computers == 1
-                   && catalog.registry()
-                          .find({RootKind::Computers, "cafebabecafebabe", "share"})
-                          .has_value());
+                   && catalog.registry().find("computer:cafebabecafebabe:share").has_value());
         expect(checks, "catalog_root_list",
                catalog.list("").status == DriveStatus::Ok
-                   && catalog.list("").entries.size() == 3);
+                   && catalog.list("").entries().size() == 3);
     }
 
     // RuntimeDriveContent + OverlayContent (fake vfs backend, no network).
@@ -416,14 +494,14 @@ BasicTestReport run_basic_tests()
         auto runtime_content = std::make_shared<RuntimeDriveContent>(runtime);
         live.set_content(std::make_shared<OverlayContent>(local, runtime_content));
 
-        const auto listed = live.list("Tanit/home");
+        const auto listed = live.list("Cloud/home");
         expect(checks, "runtime_cms_list",
                listed.status == DriveStatus::Ok
-                   && std::any_of(listed.entries.begin(), listed.entries.end(),
+                   && std::any_of(listed.entries().begin(), listed.entries().end(),
                                   [](const DirEntry& e) { return e.name == "inbox"; }),
                status_name(listed.status));
 
-        const auto note = live.read("Tanit/home/inbox/note.txt", 0, 64);
+        const auto note = live.read("Cloud/home/inbox/note.txt", 0, 64);
         expect(checks, "runtime_cms_read",
                note.status == DriveStatus::Ok
                    && std::string(note.bytes.begin(), note.bytes.end()) == "runtimeok",
@@ -431,7 +509,7 @@ BasicTestReport run_basic_tests()
 
         const auto tree = make_temp_tree();
         local->bind("vfs://home", tree / "cms");
-        const auto fixture_note = live.read("Tanit/home/inbox/note.txt", 0, 64);
+        const auto fixture_note = live.read("Cloud/home/inbox/note.txt", 0, 64);
         expect(checks, "overlay_fixture_wins",
                fixture_note.status == DriveStatus::Ok
                    && std::string(fixture_note.bytes.begin(), fixture_note.bytes.end())
@@ -533,24 +611,233 @@ BasicTestReport run_basic_tests()
         live.registry().upsert(home);
         live.set_content(content);
         content->enable_writes(cfg);
-        const auto denied = live.create_file("Tanit/home/inbox/nope.txt", true);
+        const auto denied = live.create_file("Cloud/home/inbox/nope.txt", true);
         // content still writable; session grant path:
         expect(checks, "session_create_ok", denied.status == DriveStatus::Ok, denied.detail);
         const char sbody[] = "via-session";
         expect(checks, "session_write_ok",
-               live.write_path("Tanit/home/inbox/nope.txt", 0, sbody, sizeof(sbody) - 1).status
+               live.write_path("Cloud/home/inbox/nope.txt", 0, sbody, sizeof(sbody) - 1).status
                    == DriveStatus::Ok);
         expect(checks, "session_flush_ok",
-               live.flush("Tanit/home/inbox/nope.txt").status == DriveStatus::Ok);
+               live.flush("Cloud/home/inbox/nope.txt").status == DriveStatus::Ok);
         expect(checks, "session_remove_ok",
-               live.remove_path("Tanit/home/inbox/nope.txt").status == DriveStatus::Ok);
+               live.remove_path("Cloud/home/inbox/nope.txt").status == DriveStatus::Ok);
 
         Session ro;
         ro.registry().upsert(cms_mount("home"));
         ro.set_content(content);
         expect(checks, "session_create_denied",
-               ro.create_file("Tanit/home/inbox/blocked.txt", true).status
+               ro.create_file("Cloud/home/inbox/blocked.txt", true).status
                    == DriveStatus::AccessDenied);
+
+        {
+            HandleId h = 0;
+            expect(checks, "handle_open_write",
+                   live.open("Cloud/home/inbox/note.txt", true, h) == DriveStatus::Ok && h != 0);
+            const char byte[] = "Z";
+            expect(checks, "handle_write",
+                   live.write_handle(h, 0, byte, 1).status == DriveStatus::Ok);
+            HandleId other = 0;
+            expect(checks, "handle_open_second",
+                   live.open("Cloud/home/inbox/note.txt", true, other) == DriveStatus::Ok);
+            expect(checks, "write_session_exclusive",
+                   live.write_handle(other, 0, byte, 1).status == DriveStatus::Conflict);
+            {
+                std::ofstream(tree / "cms" / "inbox" / "note.txt", std::ios::binary | std::ios::app)
+                    << "!";
+            }
+            expect(checks, "handle_flush_opened_version",
+                   live.flush_handle(h).status == DriveStatus::Conflict);
+            auto access = live.registry().find("cloud:home")->access;
+            live.registry().bump_grant_epoch("cloud:home", access.grant_epoch + 1, access);
+            expect(checks, "flush_after_revoke",
+                   live.flush_handle(h).status == DriveStatus::AccessDenied);
+
+            HandleId dir = 0;
+            expect(checks, "dir_open",
+                   live.open("Cloud/home/inbox", false, dir) == DriveStatus::Ok);
+            const auto first = live.list_handle(dir);
+            {
+                std::ofstream(tree / "cms" / "inbox" / "later.txt") << "x";
+            }
+            const auto second = live.list_handle(dir);
+            expect(checks, "dir_handle_keeps_snapshot",
+                   first.status == DriveStatus::Ok && second.status == DriveStatus::Ok
+                       && first.snapshot && first.snapshot == second.snapshot);
+        }
+
+        {
+            HandleId held = 0;
+            expect(checks, "parent_dir_open",
+                   live.open("Cloud/home/inbox", false, held) == DriveStatus::Ok && held != 0);
+            const auto held_list = live.list_handle(held);
+            const auto folded = live.list("Cloud/home/INBOX");
+            expect(checks, "list_case_fold_hit",
+                   held_list.status == DriveStatus::Ok && folded.status == DriveStatus::Ok
+                       && held_list.snapshot && held_list.snapshot == folded.snapshot);
+            const auto note_ci = live.lookup_child("Cloud/home/INBOX/NOTE.TXT");
+            expect(checks, "lookup_filename_case",
+                   note_ci.state == LookupState::Found && note_ci.entry
+                       && note_ci.entry->name == "note.txt");
+
+            expect(checks, "parent_create",
+                   live.create_file("Cloud/home/inbox/staged-size.txt", true).status
+                       == DriveStatus::Ok);
+            const char body[] = "abcd";
+            expect(checks, "parent_write",
+                   live.write_path("Cloud/home/inbox/staged-size.txt", 0, body, 4).status
+                       == DriveStatus::Ok);
+            const auto sized = live.lookup_child("Cloud/home/INBOX/staged-size.txt");
+            expect(checks, "parent_size_patched",
+                   sized.state == LookupState::Found && sized.entry && sized.entry->size
+                       && *sized.entry->size == 4);
+            const auto sibling = live.lookup_child("Cloud/home/inbox/note.txt");
+            expect(checks, "parent_sibling_kept", sibling.state == LookupState::Found);
+            const auto held_after = live.list_handle(held);
+            expect(checks, "parent_patch_keeps_handle",
+                   held_after.snapshot && held_after.snapshot == held_list.snapshot);
+
+            expect(checks, "parent_flush",
+                   live.flush("Cloud/home/inbox/staged-size.txt").status == DriveStatus::Ok);
+            const auto flushed = live.lookup_child("Cloud/home/inbox/staged-size.txt");
+            expect(checks, "parent_flush_drops_listing",
+                   flushed.state == LookupState::CacheMiss);
+            const auto again = live.list("Cloud/home/inbox");
+            expect(checks, "parent_relist",
+                   again.status == DriveStatus::Ok
+                       && std::any_of(again.entries().begin(), again.entries().end(),
+                                      [](const DirEntry& e) {
+                                          return e.name == "staged-size.txt" && e.size && *e.size == 4;
+                                      }));
+            expect(checks, "parent_rename",
+                   live.rename_path("Cloud/home/inbox/staged-size.txt",
+                                    "Cloud/home/inbox/staged-renamed.txt", false)
+                           .status
+                       == DriveStatus::Ok);
+            const auto renamed = live.lookup_child("Cloud/home/INBOX/staged-renamed.txt");
+            const auto old_name = live.lookup_child("Cloud/home/inbox/staged-size.txt");
+            const auto still = live.lookup_child("cloud/home/inbox/note.txt");
+            expect(checks, "parent_rename_moves_child",
+                   renamed.state == LookupState::Found && old_name.state == LookupState::ConfirmedMissing
+                       && still.state == LookupState::Found);
+            expect(checks, "parent_remove",
+                   live.remove_path("Cloud/home/inbox/staged-renamed.txt").status == DriveStatus::Ok);
+            const auto gone = live.lookup_child("Cloud/home/inbox/staged-renamed.txt");
+            const auto still_note = live.lookup_child("Cloud/home/inbox/note.txt");
+            const auto held_final = live.list_handle(held);
+            expect(checks, "parent_remove_confirmed_missing",
+                   gone.state == LookupState::ConfirmedMissing
+                       && still_note.state == LookupState::Found
+                       && held_final.snapshot == held_list.snapshot);
+        }
+
+        {
+            Session fold;
+            DirEntry apple;
+            apple.name = "\xC3\x84pple.txt";
+            apple.is_dir = false;
+            apple.size = 3;
+            fold.remember_list("Cloud/home/inbox", {apple});
+            const auto hit = fold.lookup_child("Cloud/home/INBOX/\xC3\xA4pple.txt");
+#if defined(_WIN32)
+            expect(checks, "filename_unicode_fold",
+                   hit.state == LookupState::Found && hit.entry && hit.entry->size
+                       && *hit.entry->size == 3);
+#else
+            expect(checks, "filename_unicode_fold_ascii",
+                   hit.state == LookupState::ConfirmedMissing);
+#endif
+        }
+
+        {
+            struct GateList final : DriveContent {
+                std::mutex mu;
+                std::condition_variable cv;
+                bool release = false;
+                std::atomic<int> calls{0};
+                ContentList list(std::string_view) override
+                {
+                    calls.fetch_add(1);
+                    std::unique_lock lock(mu);
+                    cv.wait(lock, [&] { return release; });
+                    ContentList out;
+                    out.status = DriveStatus::Ok;
+                    DirEntry e;
+                    e.name = "a.txt";
+                    e.is_dir = false;
+                    e.size = 4;
+                    out.entries.push_back(std::move(e));
+                    return out;
+                }
+                ContentStat stat(std::string_view) override { return {}; }
+                ContentRead read(std::string_view, std::uint64_t, std::uint64_t,
+                                 const ContentReadHints&) override
+                {
+                    return {};
+                }
+            };
+
+            Session flights;
+            flights.registry().upsert(cms_mount("home"));
+            auto gate = std::make_shared<GateList>();
+            flights.set_content(gate);
+            SessionListResult first_flight;
+            SessionListResult second_flight;
+            std::atomic<int> started{0};
+            std::thread t1([&] {
+                started.fetch_add(1);
+                first_flight = flights.list("Cloud/home");
+            });
+            std::thread t2([&] {
+                started.fetch_add(1);
+                second_flight = flights.list("Cloud/HOME");
+            });
+            bool overlapped = false;
+            for (int i = 0; i < 200 && !overlapped; ++i) {
+                if (started.load() >= 2 && gate->calls.load() >= 1 && flights.list_flights() >= 1)
+                    overlapped = true;
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            expect(checks, "list_single_flight_joined",
+                   overlapped && gate->calls.load() == 1, std::to_string(gate->calls.load()));
+            {
+                std::lock_guard lock(gate->mu);
+                gate->release = true;
+            }
+            gate->cv.notify_all();
+            t1.join();
+            t2.join();
+            expect(checks, "list_single_flight",
+                   gate->calls.load() == 1 && first_flight.status == DriveStatus::Ok
+                       && second_flight.status == DriveStatus::Ok && first_flight.snapshot
+                       && first_flight.snapshot == second_flight.snapshot,
+                   std::to_string(gate->calls.load()));
+        }
+
+        // Conflict/Failed journals surface for tray diagnostics.
+        {
+            JournalRecord bad;
+            bad.uri = "vfs://phone-x/pictures/x.jpg";
+            bad.drive_path = "Devices/phone-x/pictures/x.jpg";
+            bad.opened.size = 1;
+            bad.opened.size_known = true;
+            std::string err;
+            auto stage = WriteStage::create(DriveWriteLayout::under(cfg), bad, err);
+            expect(checks, "issue_stage", stage.has_value(), err);
+            if (stage) {
+                expect(checks, "issue_mark_conflict",
+                       stage->mark(WriteState::Conflict, err), err);
+                const auto issues = scan_write_issues(DriveWriteLayout::under(cfg));
+                expect(checks, "issue_scan_conflict",
+                       std::any_of(issues.begin(), issues.end(),
+                                   [](const WriteIssue& i) {
+                                       return i.state == WriteState::Conflict;
+                                   }),
+                       std::to_string(issues.size()));
+            }
+        }
     }
 
     int passed = 0;
