@@ -995,7 +995,10 @@ SessionListResult Session::list_handle(HandleId id)
         }
         mount_id = it->second.mount_id;
         grant = it->second.authorization_epoch;
-        if (it->second.dir_snapshot) {
+        drive_path = it->second.drive_path;
+        // Volume root and catalog folders (Devices, phone id) have no mount
+        // lease. A frozen snapshot there also hides mounts that appear after open.
+        if (!mount_id.empty() && it->second.dir_snapshot) {
             const auto lease = registry_.find(mount_id);
             if (!lease || lease->access.grant_epoch != grant
                 || (!lease->access.list && !lease->access.read)) {
@@ -1006,11 +1009,13 @@ SessionListResult Session::list_handle(HandleId id)
             out.status = DriveStatus::Ok;
             return out;
         }
-        drive_path = it->second.drive_path;
     }
 
-    // One snapshot per directory handle. Marker resumes and later ReadDirectory
-    // calls reuse it; a new Open lists again.
+    if (mount_id.empty())
+        return list(drive_path);
+
+    // One snapshot per mounted directory handle. Marker resumes and later
+    // ReadDirectory calls reuse it; a new Open lists again.
     const auto lease = lease_mount(mount_id);
     if (!lease || lease->authorization_epoch != grant) {
         out.status = DriveStatus::AccessDenied;
