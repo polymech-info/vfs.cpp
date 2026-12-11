@@ -439,8 +439,23 @@ ObservedEntry observe_entry(std::string_view uri)
             out.error = "the scan did not finish";
             return out;
         }
-        if (!std::filesystem::exists(status)) {
-            out.presence = Presence::Absent;
+        if (!std::filesystem::status_known(status) || !std::filesystem::exists(status)
+            || status.type() == std::filesystem::file_type::unknown) {
+#if defined(_WIN32)
+            const DWORD attrs = GetFileAttributesW(path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                const DWORD gle = GetLastError();
+                if (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_PATH_NOT_FOUND) {
+                    out.presence = Presence::Absent;
+                    return out;
+                }
+            }
+#endif
+            if (!std::filesystem::exists(status)) {
+                out.presence = Presence::Absent;
+                return out;
+            }
+            out.error = "the scan did not finish";
             return out;
         }
         if (is_link(path, status)) {
@@ -950,6 +965,9 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
             }
             if (item.delete_pending)
                 ++out.deletions_pending;
+            else if ((item.have_a && item.a.kind == EntryKind::Link && !item.have_b)
+                || (item.have_b && item.b.kind == EntryKind::Link && !item.have_a))
+                ++skipped_n;
             else
                 ++out.deferred;
             break;
@@ -1036,7 +1054,10 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
                 ++out.deferred;
                 break;
             }
-            if (dest_now.observation.kind == EntryKind::Link || dest_now.observation.kind == EntryKind::Other) {
+            // Absent observations keep the default kind. That is not a file type.
+            if (dest_now.presence == Presence::Present
+                && (dest_now.observation.kind == EntryKind::Link
+                    || dest_now.observation.kind == EntryKind::Other)) {
                 ++out.conflicts;
                 break;
             }
