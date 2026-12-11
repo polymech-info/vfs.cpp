@@ -144,6 +144,16 @@ function(pm_add_vfs_drive)
   if(TARGET pm-vfs-client)
     target_link_libraries(${_pm_drive_exe} PRIVATE pm-vfs-client)
   endif()
+  # Test the real archive adapter, not tanit-drive's archive URI stub.
+  if(TARGET pm-vfs-client AND TARGET archive_static)
+    add_executable(pm-vfs-preview-contract EXCLUDE_FROM_ALL
+      "${_pm_vfs_drive_root}/tests/preview-contract.cpp"
+      "${_pm_vfs_drive_root}/src/client/archive/archive.cpp"
+      "${_pm_vfs_drive_root}/src/client/ssh/uri.cpp"
+      "${_pm_vfs_drive_root}/src/client/ftp/uri.cpp")
+    target_compile_definitions(pm-vfs-preview-contract PRIVATE LIBARCHIVE_STATIC NOMINMAX)
+    target_link_libraries(pm-vfs-preview-contract PRIVATE pm-vfs-drive pm-vfs-client archive_static)
+  endif()
   if(TARGET pm-server-lib)
     target_link_libraries(${_pm_drive_exe} PRIVATE pm-server-lib)
   endif()

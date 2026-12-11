@@ -116,6 +116,10 @@ else()
   target_compile_options(pm-vfs-client PRIVATE -Wall -Wextra)
 endif()
 
+add_executable(pm-vfs-write-policy-test EXCLUDE_FROM_ALL tests/write-policy.cpp)
+target_link_libraries(pm-vfs-write-policy-test PRIVATE pm-vfs-client)
+target_compile_features(pm-vfs-write-policy-test PRIVATE cxx_std_20)
+
 # The CLI and its HTTP listener exist when this package is the top-level
 # project. A host such as the LLM server links pm-vfs-lib and serves the
 # routes itself.

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace pm::vfs {
@@ -20,6 +21,27 @@ struct Location {
     std::string path;
 };
 
+/// Where a destination condition is checked. A receiver check is not a
+/// filesystem CAS against unrelated writers; a client preflight races upload.
+enum class WriteCheck { Unsupported, ClientPreflight, Receiver };
+/// BoundedPeerLedger is retry of the same request while the peer retains its
+/// result, not durable exactly-once delivery or verification of body identity.
+enum class WriteReplay { None, BoundedPeerLedger };
+
+struct WriteCapabilities {
+    bool unconditional = false;
+    WriteCheck create = WriteCheck::Unsupported;
+    WriteCheck replace_if_version = WriteCheck::Unsupported;
+    bool stage_file = false;
+    WriteReplay replay = WriteReplay::None;
+};
+
+inline constexpr WriteCapabilities unconditional_bytes{true};
+inline constexpr WriteCapabilities preflight_upload{
+    true, WriteCheck::ClientPreflight, WriteCheck::ClientPreflight, true};
+inline constexpr WriteCapabilities conditional_peer_upload{
+    false, WriteCheck::Receiver, WriteCheck::Receiver, true, WriteReplay::BoundedPeerLedger};
+
 struct Capabilities {
     bool list = false;
     bool stat = false;
@@ -29,6 +51,8 @@ struct Capabilities {
     bool touch = false;
     bool remove = false;
     bool relocate = false;
+    /// Only explicitly advertised guarantees; `write` alone implies none.
+    WriteCapabilities writes;
 };
 
 struct WriteOptions {
@@ -39,9 +63,55 @@ struct WriteOptions {
     std::optional<std::int64_t> if_mtime_ms;
     /// When set, stream this local stage file instead of the @c bytes argument.
     std::string stage_path;
-    /// Client operation id for server ledger dedupe (`X-Tanit-Op`).
+    /// Advisory client id. Only a backend advertising replay can deduplicate it.
     std::string operation_id;
 };
+
+/// Convert legacy flags once. Historically empty options mean upsert for
+/// unconditional backends, but create-only for a conditional peer.
+[[nodiscard]] inline std::variant<CommitGuard, Error>
+resolve_write(const WriteOptions& opts, const WriteCapabilities& support)
+{
+    if (opts.if_size.has_value() != opts.if_mtime_ms.has_value())
+        return Error::make("EINVAL", "if_size and if_mtime must both be set");
+    if (opts.exclusive && (opts.overwrite || opts.if_size))
+        return Error::make("EINVAL", "exclusive create cannot overwrite or match a version");
+    if (!opts.stage_path.empty() && !support.stage_file)
+        return Error::make("ENOSYS", "staged write is not supported");
+    if (opts.if_size) {
+        if (support.replace_if_version == WriteCheck::Unsupported)
+            return Error::make("ENOSYS", "version-checked replace is not supported");
+        return CommitGuard{CommitCondition::MustMatchVersion, *opts.if_size, *opts.if_mtime_ms, {}};
+    }
+    if (opts.exclusive || (!opts.overwrite && !support.unconditional)) {
+        if (support.create == WriteCheck::Unsupported)
+            return Error::make("ENOSYS", "create-only write is not supported");
+        return CommitGuard{CommitCondition::MustNotExist, 0, 0, {}};
+    }
+    if (!support.unconditional)
+        return Error::make("EACCES", "overwrite requires a destination version");
+    return CommitGuard{};
+}
+
+/// For preflight-only backends: stat must return ENOENT on absence and mtime
+/// in Unix milliseconds. Never use this as a substitute for a receiver guard.
+[[nodiscard]] inline Error check_write_preflight(const CommitGuard& guard, const NodeResult& stat)
+{
+    if (guard.condition == CommitCondition::Any)
+        return {};
+    if (guard.condition == CommitCondition::MustNotExist) {
+        if (!stat.error)
+            return Error::make("EEXIST", "file exists");
+        return stat.error.code == "ENOENT" ? Error{} : stat.error;
+    }
+    if (stat.error)
+        return stat.error;
+    constexpr auto version_fields = META_SIZE | META_MTIME;
+    if ((stat.node.metadata_valid & version_fields) != version_fields
+        || stat.node.size != guard.size || stat.node.mtime != guard.mtime_ms)
+        return Error::make("ESTALE", "the file changed since it was opened");
+    return {};
+}
 
 struct OpResult {
     Error error;

@@ -1,5 +1,6 @@
 #include <pm/vfs/archive/archive.hpp>
 #include "fs/path_sanitizer.hpp"
+#include "member_reader.hpp"
 
 #include <archive.h>
 #include <archive_entry.h>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include "string/string_utils.hpp"
@@ -503,7 +505,7 @@ bool is_writable_file(const fs::path& path)
 bool parse(std::string_view uri, Location& out)
 {
     out = {};
-    if (!is_uri(uri))
+    if (!is_uri(uri) || uri.find('\0') != uri.npos)
         return false;
     const std::string_view rest = uri.substr(8);
     const auto bang = rest.find("!/");
@@ -513,7 +515,11 @@ bool parse(std::string_view uri, Location& out)
     std::string inner = normalize_member(std::string(rest.substr(bang + 2)));
     if (archive_text.empty() || !safe_inner(inner))
         return false;
-    out.archive = media::path::path_from_utf8(archive_text);
+    try {
+        out.archive = media::path::path_from_utf8(archive_text);
+    } catch (const std::system_error&) {
+        return false;
+    }
     out.inner = std::move(inner);
     return true;
 }
@@ -631,6 +637,74 @@ ListResult list(std::string_view folder_uri)
         out.children.push_back(std::move(child));
     }
     return out;
+}
+
+detail::MemberRead detail::read_member(const Location& location, std::FILE* sink, const OperationContext& ctx)
+{
+    using Reader = std::unique_ptr<::archive, decltype(&archive_read_free)>;
+    Reader reader(archive_read_new(), &archive_read_free);
+    if (!reader)
+        return {"EIO", "Could not allocate an archive reader."};
+    archive_read_support_filter_all(reader.get());
+    archive_read_support_format_all(reader.get());
+    {
+        // Synchronize pathname lookup with archive replacement. The open reader
+        // then owns its input; user progress/cancellation callbacks must not hold the lock.
+        std::lock_guard lock(g_archive_mu);
+        std::error_code ec;
+        if (!fs::is_regular_file(location.archive, ec))
+            return {(!ec || ec == std::errc::no_such_file_or_directory) ? "ENOENT" : "EIO",
+                    "Archive file was not found or is not readable."};
+        if (open_reader(reader.get(), location.archive) != ARCHIVE_OK)
+            return {"EIO", arch_err(reader.get())};
+    }
+
+    const auto prefix = location.inner + "/";
+    archive_entry* entry = nullptr;
+    for (;;) {
+        if (const auto* code = stop_code(ctx))
+            return {code};
+        const int status = archive_read_next_header(reader.get(), &entry);
+        if (status == ARCHIVE_EOF)
+            return {"ENOENT", "File was not found in the archive."};
+        if (status != ARCHIVE_OK && status != ARCHIVE_WARN)
+            return {"EIO", arch_err(reader.get())};
+        const auto raw = member_path_raw(entry);
+        const auto key = member_key(raw);
+        if (key == location.inner) {
+            if (member_is_dir(entry, raw))
+                return {"EISDIR"};
+            if (archive_entry_filetype(entry) != AE_IFREG || archive_entry_hardlink(entry))
+                return {"EINVAL", "Only regular archive files can be materialized."};
+            break;
+        }
+        if (key.compare(0, prefix.size(), prefix) == 0 && safe_inner(key))
+            return {"EISDIR"}; // archives need not contain explicit directory entries
+    }
+
+    const bool known_size = archive_entry_size_is_set(entry) && archive_entry_size(entry) >= 0;
+    const auto total = known_size ? static_cast<std::uint64_t>(archive_entry_size(entry)) : 0;
+    MemberRead result;
+    result.mtime = archive_entry_mtime(entry);
+    char buffer[64 * 1024];
+    for (;;) {
+        if (const auto* code = stop_code(ctx))
+            return {code};
+        const auto n = archive_read_data(reader.get(), buffer, sizeof(buffer));
+        if (n < 0)
+            return {"EIO", arch_err(reader.get())};
+        if (!n)
+            break;
+        const auto count = static_cast<std::size_t>(n);
+        if (std::fwrite(buffer, 1, count, sink) != count)
+            return {"EIO", "Could not write the archive preview."};
+        result.size += count;
+        if (ctx.on_progress)
+            ctx.on_progress(result.size, total);
+    }
+    if (known_size && total != result.size)
+        return {"EIO", "Incomplete archive member."};
+    return result;
 }
 
 Result extract_file(std::string_view uri, const fs::path& dest)

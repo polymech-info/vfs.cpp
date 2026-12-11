@@ -95,6 +95,8 @@ public:
     [[nodiscard]] bool adopt(std::uint64_t session_id, std::uint64_t authorization_epoch,
                              const OpenedVersion& opened, bool create_only, std::string& err);
     [[nodiscard]] bool mark(WriteState next, std::string& err);
+    /// Record the acknowledgement before releasing its stage and pending journal.
+    [[nodiscard]] bool finish_commit(std::string& err);
     [[nodiscard]] bool persist_journal(std::string& err) const;
     /// Force a durable journal checkpoint (Flush / close).
     [[nodiscard]] bool checkpoint(std::string& err);
@@ -127,8 +129,7 @@ struct WriteIssue {
 /// Scan journal/pending for Conflict/Failed/Blocked/Uploading/CommitUnknown/Dirty/Staged.
 [[nodiscard]] std::vector<WriteIssue> scan_write_issues(const DriveWriteLayout& layout);
 
-/// Dirty / Staged journals whose stage file still exists. Uploading → CommitUnknown
-/// (not auto-retried). Conflict/Failed stay on disk for scan_write_issues.
+/// Dirty / Staged journals can resume; CommitUnknown reserves the URI against replay.
 [[nodiscard]] std::vector<WriteStage> load_recoverable_stages(const DriveWriteLayout& layout);
 
 } // namespace pm::vfs::drive

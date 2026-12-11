@@ -522,13 +522,18 @@ Session::CatalogApplyResult Session::apply_catalog(std::vector<MountEntry> next)
     out.invalidated_peers = reconciled.invalidated_peers;
     {
         std::lock_guard lock(mu_);
-        if (!out.changed_mounts.empty()) {
+        if (!out.changed_mounts.empty() || !out.invalidated_peers.empty()) {
+            ++list_epoch_;
             list_cache_.clear();
             list_inflight_.clear();
             pending_creates_.clear();
         }
     }
     out.dropped_handles = invalidate_stale_handles();
+    if (content_) {
+        for (const auto& peer : out.invalidated_peers)
+            content_->invalidate_streams(peer);
+    }
     return out;
 }
 
@@ -1540,10 +1545,12 @@ ContentOp Session::flush_via_uri(const MutateTarget& target)
     if (!content_ || target.uri.empty())
         return session_fail(DriveStatus::NotFound);
     auto op = content_->flush(target.uri, commit_from(target));
-    if (op.status == DriveStatus::Ok) {
-        auto size = op.size;
+    // A clean-handle flush has no committed size. Keep its listing and
+    // open-time version intact; there is no publication to reconcile.
+    if (op.status == DriveStatus::Ok && op.size) {
+        const auto size = *op.size;
         auto mtime = op.mtime_ms;
-        if (size && !mtime) {
+        if (!mtime) {
             // Observe committed mtime outside Session::mu_ (content may lock).
             const auto stt = content_->stat(target.uri);
             if (stt.status == DriveStatus::Ok && stt.exists && stt.mtime_ms)
@@ -1557,17 +1564,15 @@ ContentOp Session::flush_via_uri(const MutateTarget& target)
             const auto it = handles_.find(target.handle_id);
             if (it != handles_.end()
                 && it->second.authorization_epoch == target.authorization_epoch) {
-                if (size) {
-                    it->second.size = *size;
-                    it->second.size_known = true;
-                    it->second.opened.size = *size;
-                    it->second.opened.size_known = true;
-                }
+                it->second.size = size;
+                it->second.size_known = true;
+                it->second.opened.size = size;
+                it->second.opened.size_known = true;
                 if (mtime) {
                     it->second.mtime_ms = *mtime;
                     it->second.opened.mtime_ms = *mtime;
                     it->second.opened.mtime_known = true;
-                } else if (size) {
+                } else {
                     it->second.opened.mtime_known = false;
                     it->second.mtime_ms.reset();
                 }

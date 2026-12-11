@@ -147,7 +147,7 @@ Survives closing the main window; ends on logout.
 
 ### Licensing (product blocker)
 
-WinFsp is GPLv3 with a FLOSS exception; commercial use needs a commercial license if Tanit Desktop cannot comply. Optional / dynamic link does **not** automatically clear this. Verify before committing the integration.
+WinFsp is GPLv3 with a FLOSS exception; commercial use needs a commercial license if Tanit Desktop cannot comply. Optional / dynamic link does **not** automatically clear this. The standalone installer ships the unmodified MSI (§15). Verify the commercial terms before that ships.
 
 ---
 
@@ -581,7 +581,7 @@ Commit policy locked (§4). Fixture + **CMS home** writable. Phone catalog mount
 - [ ] Reconnect; dial-book watch; sleep/resume
 - [x] Catalog change notifications → Explorer (`FspFileSystemNotify*`); file CRUD notify still P1
 - [ ] Diagnostics, cache settings, failed-upload UI
-- [ ] Installer optional WinFsp component; clear “missing driver” diagnostic
+- [ ] Standalone installer runs the pinned WinFsp MSI when the driver is missing (§15); clear “missing driver” diagnostic. Store does not.
 - [ ] **Commercial WinFsp license decision recorded**
 - [ ] Elevated apps / FUS smoke tests
 
@@ -661,47 +661,46 @@ Session leftovers under §11 P1. CMS server contracts: `pm-pics/server/docs/fuse
 
 ## 15. Packaging
 
-Yes, the sidecar architecture is in your favor. Microsoft Store does permit desktop applications to ship auxiliary executables, CLI tools, background processes and native libraries.
+`tanit-drive.exe` stays a sidecar. The desktop app still runs with the letter missing. WinFsp’s user-mode DLL is not enough to mount: `FspFileSystemCreate` opens the disk device created by the kernel driver.
 
-However, WinFsp differs from your other shipped tools in one important respect: it installs a kernel-mode driver.
+The driver on a current install is the side-by-side service `WinFsp+<stamp>` (this tree: `WinFsp+20261207T230324Z`), image path under `Program Files (x86)\WinFsp\SxS\...\winfsp-x64.sys`, demand-start. That `.sys` is signed by Microsoft Windows Hardware Compatibility Publisher. `winfsp-x64.dll` is a separate Authenticode signature (Navimatics). The MSI registers the service and `HKLM\Software\WOW6432Node\WinFsp\InstallDir`. Copying the signed DLL or `.sys` next to `tanit-drive.exe` does not.
 
-I would keep Tanit Drive as an optional, independently executable GPL sidecar, with the main application remaining fully functional without it.
+`FspLoad` tries `LoadLibraryW(L"winfsp-x64.dll")` first (exe directory wins), then `InstallDir\bin\winfsp-x64.dll`. A private DLL would shadow the driver it does not match. The standalone installer ships the unmodified MSI and lets that MSI place the DLL the running driver expects. `mount` still refuses when `probe_winfsp()` does not find that install.
 
-### **Keep the current packaging**
+There is no aka.ms-style URL that always returns the current MSI under one name. Pin the GitHub release asset. **v2.2** is the latest stable (published 2026-11-19) and is the build already on this machine (`2.2.26323`, file version `2.2.26323.ada6de1`).
 
-| Component                       | Store MSIX                    | Standalone installer |
-| ------------------------------- | ----------------------------- | -------------------- |
-| Tanit Desktop                   | Yes                           | Yes                  |
-| Tanit CLI                       | Yes                           | Yes                  |
-| `tanit-drive.exe` (GPL)         | Yes, subject to certification | Yes                  |
-| WinFsp user-mode DLL            | Subject to certification      | Yes                  |
-| WinFsp driver installation      | No                            | Yes                  |
-| Existing BSD VFS infrastructure | Yes                           | Yes                  |
+| | |
+|---|---|
+| Installer | https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi |
+| SHA256 | `36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19` |
+| Release index | https://github.com/winfsp/winfsp/releases/latest |
+| Download page | https://winfsp.dev/rel/ |
+| winget (dev machines only) | `winget install WinFsp.WinFsp` |
 
-For the Store build, detect WinFsp at runtime and gracefully disable mounting if unavailable.
+The index URL moves when upstream tags a new release. The MSI URL and hash do not. Bump both together; do not track `releases/latest` from the installer.
 
-### **Certification notes**
+### Standalone installer — same shape as the VC++ redist
 
-I would disclose it explicitly in Partner Center:
+`scripts/fetch-vc-redist.ps1` downloads `VC_redist.x64.exe` into `dist/installer/redist/`. NSIS (`dist/installer/installer.nsi` and the zip/viewer scripts) embeds it with `File /nonfatal` and runs it quiet before copying the app. WinFsp joins that redist directory as the unmodified MSI. Do not repackage the driver, and do not pass `ADDLOCAL=ALL` (that feature set is headers, import libs, and samples for a build machine).
 
-> Tanit includes an optional open-source filesystem sidecar, tanit-drive.exe, which enables users to mount folders shared by paired devices. This functionality requires an independently installed WinFsp filesystem driver. The primary application operates normally without WinFsp. The Store package does not install or modify kernel-mode drivers.
+```text
+msiexec /i winfsp-2.2.26323.msi /qn /norestart
+```
 
-Microsoft's current policy 10.2.4 still requires disclosure of third-party driver dependencies, with exceptions considered individually. Optional functionality does not explicitly exempt us from that requirement.&#x20;
+Run that only when the driver is absent (`probe_winfsp` / `tanit-drive driver status`). An existing WinFsp — including one installed for rclone or SSHFS — stays. Exit `0` and `3010` (success, reboot requested) are success. The fetch script and the NSIS `ExecWait` are not wired yet; this section is the contract for that change.
 
-[image](https://www.google.com/s2/favicons?domain=https://learn.microsoft.com\&sz=32)
+Build machines that compile `FEATURE_FUSE_DRIVE_WINFSP=1` still need the SDK (`inc/` + `lib/winfsp-x64.lib`). CMake looks at `-DWINFSP_DIR`, then `C:/Program Files (x86)/WinFsp`, then `C:/Program Files/WinFsp`. Developer install of the same MSI: `msiexec /i winfsp-2.2.26323.msi ADDLOCAL=ALL`. There is no `packages/WinFsp` tree. A checkout on a machine without that SDK still builds `tanit-drive` with mount compiled out.
 
-Microsoft Learn
+### Store
 
+The MSIX does not contain the MSI and does not install or modify kernel drivers. Mount stays disabled until some other install has registered WinFsp. Disclose that in Partner Center (policy 10.2.4, third-party driver dependencies):
 
+> Tanit includes an optional filesystem sidecar, tanit-drive.exe, which mounts folders shared by paired devices. Mounting requires the WinFsp filesystem driver. The standalone Tanit installer runs the unmodified WinFsp MSI when that driver is missing. The Store package does not include or launch that MSI. The app runs normally without it.
 
-### **My recommendation**
+| Component | Store MSIX | Standalone installer |
+|---|---|---|
+| Tanit Desktop, CLI, `tanit-drive.exe` | Yes | Yes |
+| WinFsp MSI (unmodified, quiet, only if the driver is missing) | No | Yes |
+| Loose `winfsp-x64.dll` / `winfsp-x64.sys` next to the exe | No | No |
 
-- Keep the existing MSIX and billing infrastructure.
-- Publish `tanit-drive` under GPLv3.
-- Retain BSD-3-Clause for the shared libraries.
-- Offer a complete standalone installer containing WinFsp.
-- Submit the optional sidecar in the next Store release with transparent certification notes.
-
-There is no reason to redesign the architecture prematurely. If Microsoft objects, we can exclude the sidecar from the Store build using the existing feature flag.
-
-**The licensing issue looks manageable. Store approval is the only significant remaining uncertainty.**
+Redistribution grant in the WinFsp license is the unmodified installer, plus linking the DLL under the FLOSS exception. Commercial terms for Tanit are still an open product decision (§2, §12). GPLv3 for `tanit-drive`, BSD-3-Clause for the shared VFS libraries. If Store certification rejects the sidecar, `FEATURE_FUSE_DRIVE` already keeps it out of that build.

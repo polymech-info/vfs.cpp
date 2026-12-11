@@ -433,8 +433,8 @@ bool WriteStage::mark(WriteState next, std::string& err)
             || next == WriteState::Failed || next == WriteState::CommitUnknown;
         break;
     case WriteState::CommitUnknown:
-        ok = next == WriteState::Committed || next == WriteState::Conflict
-            || next == WriteState::Failed || next == WriteState::Staged;
+        err = "commit unknown: backend acknowledgement required";
+        return false;
         break;
     case WriteState::Conflict:
     case WriteState::Failed:
@@ -450,7 +450,21 @@ bool WriteStage::mark(WriteState next, std::string& err)
         return false;
     }
     record_.state = next;
-    return persist_journal_now(err);
+    if (persist_journal_now(err))
+        return true;
+    record_.state = cur;
+    return false;
+}
+
+bool WriteStage::finish_commit(std::string& err)
+{
+    if (!mark(WriteState::Committed, err))
+        return false;
+    std::error_code ec;
+    std::filesystem::remove(record_.stage_path, ec);
+    if (!ec)
+        std::filesystem::remove(journal_path_, ec);
+    return true; // publication was acknowledged, even if cleanup failed
 }
 
 bool WriteStage::checkpoint(std::string& err)
@@ -477,9 +491,7 @@ bool WriteStage::persist_journal_now(std::string& err) const
 
 bool WriteStage::commit_replace(const std::filesystem::path& dest, std::string& err)
 {
-    if (record_.state == WriteState::Blocked || record_.state == WriteState::CommitUnknown) {
-        err = record_.state == WriteState::CommitUnknown ? "commit unknown — reconcile first"
-                                                         : "stage blocked";
+    if (!writable_state(err)) {
         return false;
     }
     std::error_code ec;
@@ -646,11 +658,7 @@ bool WriteStage::commit_replace(const std::filesystem::path& dest, std::string& 
     }
 #endif
 
-    record_.state = WriteState::Committed;
-    std::filesystem::remove(record_.stage_path, ec);
-    std::filesystem::remove(journal_path_, ec);
-    err.clear();
-    return true;
+    return finish_commit(err);
 }
 
 std::vector<WriteIssue> scan_write_issues(const DriveWriteLayout& layout)
@@ -661,7 +669,7 @@ std::vector<WriteIssue> scan_write_issues(const DriveWriteLayout& layout)
         return out;
     for (std::filesystem::directory_iterator it(layout.journal_pending, ec), end;
          !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec))
+        if (it->path().extension() != ".json" || !it->is_regular_file(ec))
             continue;
         std::ifstream in(it->path(), std::ios::binary);
         if (!in)
@@ -697,6 +705,7 @@ std::optional<WriteStage> WriteStage::reopen(const DriveWriteLayout& layout,
         return std::nullopt;
     }
     nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+    in.close(); // allow atomic replacement of this journal on Windows
     JournalRecord record;
     if (!record_from_json(j, record, err))
         return std::nullopt;
@@ -720,6 +729,9 @@ std::optional<WriteStage> WriteStage::reopen(const DriveWriteLayout& layout,
 
     WriteStage out;
     out.record_ = std::move(record);
+    // Handle ids are process-local. Only an uncommitted stage can change owners.
+    if (out.record_.state == WriteState::Dirty || out.record_.state == WriteState::Staged)
+        out.record_.session_id = 0;
     out.journal_path_ = journal_path;
     out.layout_cache_write_ = layout.cache_write;
     // Interrupted upload is unknown — do not auto-retry as Staged.
@@ -740,15 +752,15 @@ std::vector<WriteStage> load_recoverable_stages(const DriveWriteLayout& layout)
         return out;
     for (std::filesystem::directory_iterator it(layout.journal_pending, ec), end;
          !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec))
+        if (it->path().extension() != ".json" || !it->is_regular_file(ec))
             continue;
         std::string err;
         auto stage = WriteStage::reopen(layout, it->path(), err);
         if (!stage)
             continue;
         const auto state = stage->state();
-        // CommitUnknown stays visible via scan_write_issues — do not auto-adopt.
-        if (state != WriteState::Dirty && state != WriteState::Staged)
+        if (state != WriteState::Dirty && state != WriteState::Staged
+            && state != WriteState::CommitUnknown)
             continue;
         out.push_back(std::move(*stage));
     }

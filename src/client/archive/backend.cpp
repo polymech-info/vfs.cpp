@@ -1,12 +1,61 @@
 #include <pm/vfs/archive/backend.hpp>
 
 #include <pm/vfs/archive/archive.hpp>
+#include "member_reader.hpp"
 
+#include <cerrno>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace {
+
+namespace fs = std::filesystem;
+namespace vfs = pm::vfs;
+
+fs::path decoder_suffix(std::string_view leaf)
+{
+    const auto dot = leaf.rfind('.');
+    if (dot == 0 || dot == leaf.npos || dot + 1 == leaf.size())
+        return {};
+    const auto suffix = leaf.substr(dot);
+    // Archive names are not host paths. Keep a usable extension only, never
+    // a path separator, control character, or NTFS stream/alias.
+    if (suffix.size() > 200 || suffix.back() == ' ' || suffix.find_first_of("\\/:*?\"<>|") != suffix.npos)
+        return {};
+    for (unsigned char c : suffix)
+        if (c < 0x20 || c == 0x7f)
+            return {};
+    try {
+        return fs::u8path(suffix.begin(), suffix.end());
+    } catch (const std::system_error&) {
+        return {}; // the member name may not have a representable host suffix
+    }
+}
+
+std::FILE* create_preview_file(const fs::path& path)
+{
+#ifdef _WIN32
+    return _wfopen(path.c_str(), L"wbx");
+#else
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return nullptr;
+    if (auto* sink = ::fdopen(fd, "wb"))
+        return sink;
+    const int error = errno;
+    ::close(fd);
+    ::unlink(path.c_str());
+    errno = error;
+    return nullptr;
+#endif
+}
 
 class ArchiveBackend final : public pm::vfs::Backend {
 public:
@@ -78,6 +127,55 @@ public:
         out.node.size = st.size;
         out.node.mtime = st.mtime;
         return out;
+    }
+
+    [[nodiscard]] vfs::MaterializeResult materialize(const vfs::Location& loc,
+                                                     const vfs::OperationContext& ctx) override
+    {
+        namespace ar = vfs::archive;
+        if (const auto* code = ar::detail::stop_code(ctx))
+            return {vfs::Error::make(code)};
+        ar::Location member;
+        if (!ar::parse(loc.uri, member))
+            return {vfs::Error::make("EINVAL", "Invalid archive location.")};
+        if (member.inner.empty())
+            return {vfs::Error::make("EISDIR")};
+
+        std::error_code ec;
+        const auto dir = fs::temp_directory_path(ec);
+        if (ec)
+            return {vfs::Error::make("EIO", ec.message())};
+        const auto leaf = member.inner.substr(member.inner.find_last_of('/') + 1);
+        const auto suffix = decoder_suffix(leaf);
+        auto stage = std::make_shared<vfs::MaterializedFile>();
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> sink(nullptr, &std::fclose);
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            stage->path = vfs::make_cache_temp(dir);
+            stage->path += suffix;
+            sink.reset(create_preview_file(stage->path));
+            if (sink)
+                break;
+            if (errno != EEXIST)
+                return {vfs::Error::make("EIO", "Could not create an archive preview file.")};
+        }
+        if (!sink)
+            return {vfs::Error::make("EEXIST", "Could not reserve an archive preview file.")};
+        stage->ephemeral = true; // sink closes before stage cleanup on every exit
+        auto read = ar::detail::read_member(member, sink.get(), ctx);
+        if (read.error_code)
+            return {vfs::Error::make(read.error_code, std::move(read.message))};
+        if (std::fclose(sink.release()) != 0)
+            return {vfs::Error::make("EIO", "Could not finish writing the archive preview.")};
+        if (const auto* code = ar::detail::stop_code(ctx))
+            return {vfs::Error::make(code)};
+
+        stage->size = read.size;
+        stage->node.name = leaf;
+        stage->node.path = loc.uri;
+        stage->node.type = "file";
+        stage->node.size = read.size;
+        stage->node.mtime = read.mtime;
+        return {{}, std::move(stage)};
     }
 
     [[nodiscard]] pm::vfs::OpenReadResult open_read(const pm::vfs::Location& /*loc*/,

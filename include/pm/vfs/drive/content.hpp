@@ -119,6 +119,8 @@ public:
     {
         return {};
     }
+    /// A committed stage returns its logical size (including zero). A clean
+    /// existing-file handle succeeds without a size: nothing was published.
     [[nodiscard]] virtual ContentOp flush(std::string_view /*uri*/,
                                           const ContentCommit& /*commit*/ = {})
     {
@@ -213,6 +215,7 @@ public:
 
 private:
     struct StreamCache;
+    [[nodiscard]] ContentOp flush_locked(std::string_view uri, const ContentCommit& commit);
     [[nodiscard]] ContentOp ensure_stage_locked(std::string_view uri, const ContentCommit& commit);
     [[nodiscard]] ContentOp ok_op() const;
     [[nodiscard]] ContentOp fail_op(DriveStatus status, std::string detail = {}) const;

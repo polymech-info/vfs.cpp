@@ -119,6 +119,7 @@ public:
         caps.stat = true;
         caps.read = true;
         caps.write = true;
+        caps.writes = pm::vfs::unconditional_bytes;
         caps.mkdir = true;
         caps.touch = true;
         caps.remove = true;
@@ -315,10 +316,13 @@ public:
     }
 
     [[nodiscard]] pm::vfs::OpResult open_write(const pm::vfs::Location& loc,
-                                               const pm::vfs::WriteOptions&,
+                                               const pm::vfs::WriteOptions& opts,
                                                std::string_view bytes,
                                                const pm::vfs::OperationContext&) override
     {
+        const auto policy = pm::vfs::resolve_write(opts, pm::vfs::unconditional_bytes);
+        if (const auto* error = std::get_if<pm::vfs::Error>(&policy))
+            return {*error, {}};
         pm::vfs::OpResult out;
         fs::path path;
         try {

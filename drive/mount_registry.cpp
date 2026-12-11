@@ -257,6 +257,12 @@ CatalogReconcileResult MountRegistry::reconcile(std::vector<MountEntry> incoming
 
     std::lock_guard lock(mu_);
     const auto previous = mounts_;
+    const auto invalidate = [&](const MountEntry& mount) {
+        const auto authority = mount.uri_prefix.substr(6, mount.uri_prefix.find('/', 6) - 6);
+        if (!authority.empty() && std::ranges::find(out.invalidated_peers, authority)
+                                      == out.invalidated_peers.end())
+            out.invalidated_peers.push_back(authority);
+    };
     std::vector<MountEntry> merged;
     merged.reserve(candidates.size());
 
@@ -283,14 +289,19 @@ CatalogReconcileResult MountRegistry::reconcile(std::vector<MountEntry> incoming
             // Path spelling: prefer incoming (rename/move) without bumping epoch.
             if (incoming.availability == MountAvailability::Unknown)
                 incoming.availability = old->availability;
-            else if (incoming.availability != old->availability)
+            else if (incoming.availability != old->availability) {
                 out.availability_changed.push_back(incoming.id);
+                invalidate(*old);
+            }
             if (path_moved)
                 out.changed_mounts.push_back(incoming.id); // Explorer notify only
             merged.push_back(std::move(incoming));
             continue;
         }
         incoming.access.grant_epoch = alloc_epoch_locked();
+        invalidate(*old);
+        if (!same_target)
+            invalidate(incoming);
         if (!same_target)
             out.redirected.push_back(incoming.id);
         if (!same_access)
@@ -310,6 +321,7 @@ CatalogReconcileResult MountRegistry::reconcile(std::vector<MountEntry> incoming
             }
         }
         if (!still) {
+            invalidate(p);
             out.removed.push_back(p.id);
             out.changed_mounts.push_back(p.id);
         }
