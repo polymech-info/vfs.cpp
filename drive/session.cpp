@@ -21,6 +21,13 @@ namespace {
 using media::strutil::ascii_fold;
 using media::strutil::equals_ascii_ci;
 
+/// Offline and Suspect both fail-fast for remote I/O. Suspect means a dial is
+/// already scheduled; Offline means dials failed or the peer is known down.
+[[nodiscard]] bool transport_down(MountAvailability a) noexcept
+{
+    return a == MountAvailability::Offline || a == MountAvailability::Suspect;
+}
+
 std::string ascii_lower(std::string_view s)
 {
     std::string out;
@@ -162,14 +169,19 @@ void Session::erase_listing_locked(std::string_view canon) const
 {
     const auto key = path_fold_key(canon);
     const std::string prefix = key.empty() ? std::string() : key + "/";
+    bool erased = false;
     for (auto it = list_cache_.begin(); it != list_cache_.end();) {
         const bool self = it->first == key;
         const bool nested = !prefix.empty() && it->first.starts_with(prefix);
-        if (self || nested)
+        if (self || nested) {
+            erased = true;
             it = list_cache_.erase(it);
-        else
+        } else {
             ++it;
+        }
     }
+    if (erased)
+        ++list_epoch_;
 }
 
 void Session::invalidate_path_cache_locked(std::string_view drive_path) const
@@ -179,7 +191,9 @@ void Session::invalidate_path_cache_locked(std::string_view drive_path) const
     if (!normalize_drive_path(drive_path, canon, st))
         canon = std::string(drive_path);
     erase_listing_locked(canon);
-    list_cache_.erase(path_fold_key(parent_path(canon)));
+    const auto parent_key = path_fold_key(parent_path(canon));
+    if (list_cache_.erase(parent_key))
+        ++list_epoch_;
 }
 
 void Session::note_file_size_locked(std::string_view canon, std::uint64_t size, bool exact) const
@@ -192,31 +206,27 @@ void Session::note_file_size_locked(std::string_view canon, std::uint64_t size, 
     if (it == list_cache_.end() || !it->second.snapshot)
         return;
     const auto key = filename_fold_key(leaf);
-    std::vector<DirEntry> next(*it->second.snapshot);
-    auto found = next.end();
-    for (auto e = next.begin(); e != next.end(); ++e) {
-        if (filename_fold_key(e->name) == key) {
-            found = e;
-            break;
+    DirMetaDelta delta;
+    delta.kind = it->second.by_name.count(key) || it->second.deltas.count(key)
+        ? DirMetaDelta::Kind::Size
+        : DirMetaDelta::Kind::File;
+    delta.size = size;
+    delta.exact = exact;
+    delta.name = std::string(leaf);
+    if (!exact) {
+        if (const auto dit = it->second.deltas.find(key); dit != it->second.deltas.end()
+            && dit->second.size && *dit->second.size > size) {
+            delta.size = *dit->second.size;
+        } else if (const auto hit = it->second.by_name.find(key);
+                   hit != it->second.by_name.end() && hit->second < it->second.snapshot->size()) {
+            const auto& base = (*it->second.snapshot)[hit->second];
+            if (base.size && *base.size > size)
+                delta.size = *base.size;
         }
     }
-    DirEntry entry;
-    if (found != next.end())
-        entry = *found;
-    else
-        entry.name = std::string(leaf);
-    entry.is_dir = false;
-    std::uint64_t next_size = size;
-    if (!exact && found != next.end() && found->size && *found->size > size)
-        next_size = *found->size;
-    entry.size = next_size;
-    entry.mtime_ms.reset();
-    if (found != next.end())
-        *found = std::move(entry);
-    else
-        next.push_back(std::move(entry));
-    it->second.snapshot = std::make_shared<const std::vector<DirEntry>>(std::move(next));
-    reindex_cache_locked(it->second);
+    it->second.deltas[key] = std::move(delta);
+    ++it->second.content_revision;
+    ++list_epoch_;
 }
 
 void Session::note_directory_locked(std::string_view canon) const
@@ -229,27 +239,12 @@ void Session::note_directory_locked(std::string_view canon) const
     if (it == list_cache_.end() || !it->second.snapshot)
         return;
     const auto key = filename_fold_key(leaf);
-    std::vector<DirEntry> next(*it->second.snapshot);
-    auto found = next.end();
-    for (auto entry = next.begin(); entry != next.end(); ++entry) {
-        if (filename_fold_key(entry->name) == key) {
-            found = entry;
-            break;
-        }
-    }
-    DirEntry dir;
-    if (found != next.end())
-        dir = *found;
-    else
-        dir.name = std::string(leaf);
-    dir.is_dir = true;
-    dir.size.reset();
-    if (found != next.end())
-        *found = std::move(dir);
-    else
-        next.push_back(std::move(dir));
-    it->second.snapshot = std::make_shared<const std::vector<DirEntry>>(std::move(next));
-    reindex_cache_locked(it->second);
+    DirMetaDelta delta;
+    delta.kind = DirMetaDelta::Kind::Dir;
+    delta.name = std::string(leaf);
+    it->second.deltas[key] = std::move(delta);
+    ++it->second.content_revision;
+    ++list_epoch_;
 }
 
 void Session::drop_child_locked(std::string_view canon) const
@@ -262,14 +257,11 @@ void Session::drop_child_locked(std::string_view canon) const
     if (it == list_cache_.end() || !it->second.snapshot)
         return;
     const auto key = filename_fold_key(leaf);
-    std::vector<DirEntry> next;
-    next.reserve(it->second.snapshot->size());
-    for (const auto& entry : *it->second.snapshot) {
-        if (filename_fold_key(entry.name) != key)
-            next.push_back(entry);
-    }
-    it->second.snapshot = std::make_shared<const std::vector<DirEntry>>(std::move(next));
-    reindex_cache_locked(it->second);
+    DirMetaDelta delta;
+    delta.kind = DirMetaDelta::Kind::Removed;
+    it->second.deltas[key] = std::move(delta);
+    ++it->second.content_revision;
+    ++list_epoch_;
 }
 
 void Session::move_child_locked(std::string_view from_canon, std::string_view to_canon) const
@@ -435,7 +427,33 @@ LookupResult Session::lookup_child(std::string_view drive_path) const
         return out;
     }
     it->second.last_access = now;
-    const auto hit = it->second.by_name.find(filename_fold_key(leaf));
+    const auto fold = filename_fold_key(leaf);
+    if (const auto dit = it->second.deltas.find(fold); dit != it->second.deltas.end()) {
+        if (dit->second.kind == DirMetaDelta::Kind::Removed) {
+            out.state = it->second.complete ? LookupState::ConfirmedMissing : LookupState::CacheMiss;
+            return out;
+        }
+        DirEntry entry;
+        if (const auto hit = it->second.by_name.find(fold);
+            hit != it->second.by_name.end() && hit->second < it->second.snapshot->size()) {
+            entry = (*it->second.snapshot)[hit->second];
+        } else {
+            entry.name = dit->second.name.empty() ? std::string(leaf) : dit->second.name;
+        }
+        if (dit->second.kind == DirMetaDelta::Kind::Dir) {
+            entry.is_dir = true;
+            entry.size.reset();
+        } else {
+            entry.is_dir = false;
+            if (dit->second.size)
+                entry.size = *dit->second.size;
+            entry.mtime_ms.reset();
+        }
+        out.state = LookupState::Found;
+        out.entry = std::move(entry);
+        return out;
+    }
+    const auto hit = it->second.by_name.find(fold);
     if (hit != it->second.by_name.end() && hit->second < it->second.snapshot->size()) {
         out.state = LookupState::Found;
         out.entry = (*it->second.snapshot)[hit->second];
@@ -497,7 +515,7 @@ Session::CatalogApplyResult Session::apply_catalog(std::vector<MountEntry> next)
     CatalogApplyResult out;
     const auto reconciled = registry_.reconcile(std::move(next));
     if (!reconciled.ok) {
-        // Previous catalog retained — do not drop handles/caches on a bad Places rewrite.
+        // Previous catalog retained � do not drop handles/caches on a bad Places rewrite.
         return out;
     }
     out.changed_mounts = reconciled.changed_mounts;
@@ -512,6 +530,76 @@ Session::CatalogApplyResult Session::apply_catalog(std::vector<MountEntry> next)
     }
     out.dropped_handles = invalidate_stale_handles();
     return out;
+}
+
+namespace {
+
+std::string peer_from_uri_prefix(std::string_view uri_prefix)
+{
+    constexpr std::string_view kScheme = "vfs://";
+    if (uri_prefix.size() <= kScheme.size() || uri_prefix.substr(0, kScheme.size()) != kScheme)
+        return {};
+    auto rest = uri_prefix.substr(kScheme.size());
+    const auto slash = rest.find('/');
+    return std::string(slash == std::string_view::npos ? rest : rest.substr(0, slash));
+}
+
+void mark_handles_deleted_under(std::unordered_map<HandleId, DriveFileHandle>& handles,
+                                std::string_view canon)
+{
+    for (auto& [_, h] : handles) {
+        if (!path_is_under(h.drive_path, canon))
+            continue;
+        // Keep the handle id alive for WinFsp Close. Clear write so Cleanup/Flush
+        // cannot commit a stage against a path that no longer exists as this object.
+        h.deleted = true;
+        h.writable = false;
+        h.write_kind = HandleWriteKind::None;
+    }
+}
+
+} // namespace
+
+void Session::set_mount_availability(std::string_view mount_id, MountAvailability availability)
+{
+    if (mount_id.empty())
+        return;
+    const auto before = registry_.find(mount_id);
+    if (!before)
+        return;
+    const std::string peer = peer_from_uri_prefix(before->uri_prefix);
+    const std::string mount_path = before->path;
+    if (!registry_.set_availability(mount_id, availability))
+        return;
+    {
+        std::lock_guard lock(mu_);
+        // Offline: drop listings so Explorer cannot reuse ConfirmedMissing /
+        // Found answers from when the phone was up. Online (reconnect): same �
+        // transport may have new folder contents; force a fresh list.
+        if (!mount_path.empty()) {
+            const auto key = path_fold_key(mount_path);
+            list_cache_.erase(key);
+            // Children cached under this mount (Downloads/� keys).
+            for (auto it = list_cache_.begin(); it != list_cache_.end();) {
+                if (it->first == key || it->first.rfind(key + "/", 0) == 0)
+                    it = list_cache_.erase(it);
+                else
+                    ++it;
+            }
+        }
+    }
+    if (content_ && !peer.empty())
+        content_->invalidate_streams(peer);
+}
+
+void Session::set_peer_availability(std::string_view peer, MountAvailability availability)
+{
+    if (peer.empty())
+        return;
+    for (const auto& entry : registry_.list()) {
+        if (peer_from_uri_prefix(entry.uri_prefix) == peer)
+            set_mount_availability(entry.id, availability);
+    }
 }
 
 SessionListResult Session::list(std::string_view drive_path) const
@@ -536,7 +624,7 @@ SessionListResult Session::list(std::string_view drive_path) const
         out.status = DriveStatus::NotFound;
         return out;
     }
-    if (lease->availability == MountAvailability::Offline) {
+    if (transport_down(lease->availability)) {
         out.status = DriveStatus::NotConnected;
         return out;
     }
@@ -555,10 +643,11 @@ SessionListResult Session::list(std::string_view drive_path) const
 
     std::shared_ptr<ListFlight> flight;
     bool leader = false;
+    std::uint64_t flight_epoch = 0;
     {
         std::lock_guard lock(mu_);
         const auto it = list_cache_.find(key);
-        if (it != list_cache_.end() && it->second.snapshot) {
+        if (it != list_cache_.end() && it->second.snapshot && it->second.deltas.empty()) {
             const auto now = std::chrono::steady_clock::now();
             if (now - it->second.fetched_at <= k_list_fresh_ttl
                 && (it->second.authorization_epoch == 0
@@ -579,6 +668,10 @@ SessionListResult Session::list(std::string_view drive_path) const
             flight = inf->second;
         } else {
             flight = std::make_shared<ListFlight>();
+            flight->authorization_epoch = lease->authorization_epoch;
+            flight->connection_generation = connection_generation_;
+            flight->content_revision = list_epoch_;
+            flight_epoch = list_epoch_;
             list_inflight_.emplace(key, flight);
             leader = true;
         }
@@ -586,7 +679,13 @@ SessionListResult Session::list(std::string_view drive_path) const
     if (!leader) {
         std::unique_lock wait(flight->mu);
         flight->cv.wait(wait, [&] { return flight->done; });
-        return flight->result;
+        auto result = flight->result;
+        // Waiters must not trust a listing captured under a revoked lease.
+        if (!lease_still_valid(*lease) || !lease->access.list) {
+            result.status = DriveStatus::AccessDenied;
+            result.snapshot.reset();
+        }
+        return result;
     }
 
     SessionListResult produced;
@@ -600,7 +699,24 @@ SessionListResult Session::list(std::string_view drive_path) const
             if (produced.status == DriveStatus::Ok) {
                 auto snap = std::make_shared<const std::vector<DirEntry>>(std::move(listed.entries));
                 produced.snapshot = snap;
-                remember_list(drive_path, std::move(snap), lease->authorization_epoch);
+                // Publish only when no mutation invalidated listings mid-flight.
+                std::lock_guard lock(mu_);
+                if (flight_epoch == list_epoch_
+                    && flight->authorization_epoch == lease->authorization_epoch
+                    && flight->connection_generation == connection_generation_) {
+                    CachedDir cached;
+                    cached.snapshot = snap;
+                    cached.authorization_epoch = lease->authorization_epoch;
+                    cached.complete = true;
+                    cached.content_revision = list_epoch_;
+                    const auto now = std::chrono::steady_clock::now();
+                    cached.fetched_at = now;
+                    cached.last_access = now;
+                    prune_idle_cache_locked();
+                    auto& slot = list_cache_[key];
+                    slot = std::move(cached);
+                    reindex_cache_locked(slot);
+                }
             }
         }
     } catch (...) {
@@ -642,7 +758,7 @@ ContentStat Session::stat(std::string_view drive_path) const
         out.status = DriveStatus::NotFound;
         return out;
     }
-    if (lease->availability == MountAvailability::Offline && !resolved.rel.empty()) {
+    if (transport_down(lease->availability) && !resolved.rel.empty()) {
         out.status = DriveStatus::NotConnected;
         return out;
     }
@@ -659,7 +775,7 @@ ContentStat Session::stat(std::string_view drive_path) const
     }
     const auto looked = lookup_child(drive_path);
     if (looked.state == LookupState::Found && looked.entry) {
-        // A file with no mtime is not a complete observation — the next overwrite
+        // A file with no mtime is not a complete observation � the next overwrite
         // needs both. Listings and size patches omit mtime; content stat fills it.
         const bool file_without_mtime = !looked.entry->is_dir && !looked.entry->mtime_ms;
         if (!file_without_mtime) {
@@ -711,7 +827,7 @@ ContentRead Session::read(std::string_view drive_path, std::uint64_t offset,
         out.status = DriveStatus::NotFound;
         return out;
     }
-    if (lease->availability == MountAvailability::Offline) {
+    if (transport_down(lease->availability)) {
         out.status = DriveStatus::NotConnected;
         return out;
     }
@@ -777,7 +893,7 @@ DriveStatus Session::open_resolved(const ResolvedPath& resolved, bool is_dir,
         const auto lease = lease_mount(resolved.mount_id);
         if (!lease)
             return DriveStatus::NotFound;
-        if (lease->availability == MountAvailability::Offline && !resolved.rel.empty())
+        if (transport_down(lease->availability) && !resolved.rel.empty())
             return DriveStatus::NotConnected;
         if (!is_dir && !lease->access.read)
             return DriveStatus::AccessDenied;
@@ -854,6 +970,15 @@ DriveStatus Session::open_resolved(const ResolvedPath& resolved, bool is_dir,
     }
     if (writable)
         h.write_session = next_write_session_++;
+    // Path hash at open � rename rewrites drive_path but keeps IndexNumber stable.
+    {
+        std::uint64_t hash = 1469598103934665603ull;
+        for (unsigned char c : h.drive_path) {
+            hash ^= c;
+            hash *= 1099511628211ull;
+        }
+        h.index_number = hash ? hash : 1;
+    }
     out = h.id;
     handles_.emplace(h.id, h);
     return DriveStatus::Ok;
@@ -885,7 +1010,7 @@ DriveStatus Session::open(std::string_view drive_path, bool want_write, HandleId
     const auto lease = lease_mount(resolved.mount_id);
     if (!lease)
         return DriveStatus::NotFound;
-    if (lease->availability == MountAvailability::Offline && !resolved.rel.empty())
+    if (transport_down(lease->availability) && !resolved.rel.empty())
         return DriveStatus::NotConnected;
     if (!lease->access.read && !resolved.rel.empty())
         return DriveStatus::AccessDenied;
@@ -926,7 +1051,7 @@ DriveStatus Session::open_cached(std::string_view drive_path, const DirEntry& li
     const auto lease = lease_mount(resolved.mount_id);
     if (!lease)
         return DriveStatus::NotFound;
-    if (lease->availability == MountAvailability::Offline && !resolved.rel.empty())
+    if (transport_down(lease->availability) && !resolved.rel.empty())
         return DriveStatus::NotConnected;
     if (!listed.is_dir && !lease->access.read)
         return DriveStatus::AccessDenied;
@@ -958,6 +1083,11 @@ ContentRead Session::read_handle(HandleId id, std::uint64_t offset, std::uint64_
             out.status = DriveStatus::NotSupported;
             return out;
         }
+        // Unlinked handle must not read a replacement at the same URI.
+        if (it->second.deleted) {
+            out.status = DriveStatus::NotFound;
+            return out;
+        }
         if (!it->second.readable) {
             out.status = DriveStatus::AccessDenied;
             return out;
@@ -975,7 +1105,7 @@ ContentRead Session::read_handle(HandleId id, std::uint64_t offset, std::uint64_
         out.status = DriveStatus::AccessDenied;
         return out;
     }
-    if (lease->availability == MountAvailability::Offline) {
+    if (transport_down(lease->availability)) {
         out.status = DriveStatus::NotConnected;
         return out;
     }
@@ -1181,7 +1311,7 @@ ContentOp Session::gate_path_mutate(std::string_view drive_path, bool need_creat
     if (!got)
         return session_fail(DriveStatus::NotFound);
     lease = std::move(*got);
-    if (lease.availability == MountAvailability::Offline)
+    if (transport_down(lease.availability))
         return session_fail(DriveStatus::NotConnected);
     if (need_create && !lease.access.create)
         return session_fail(DriveStatus::AccessDenied, "create");
@@ -1203,7 +1333,7 @@ ContentOp Session::create_file(std::string_view drive_path, bool exclusive)
         return gate;
     if (!content_)
         return session_fail(DriveStatus::NotFound);
-    // Always exclusive at Session — create-or-truncate would bypass overwrite grants.
+    // Always exclusive at Session - create-or-truncate would bypass overwrite grants.
     (void)exclusive;
     auto op = content_->create_file(resolved.uri, true);
     if (op.status == DriveStatus::Ok) {
@@ -1218,6 +1348,58 @@ ContentOp Session::create_file(std::string_view drive_path, bool exclusive)
         }
     }
     return op;
+}
+
+void Session::rollback_orphan_create(std::string_view drive_path)
+{
+    std::string canon;
+    DriveStatus st = DriveStatus::Ok;
+    if (!normalize_drive_path(drive_path, canon, st))
+        return;
+    PendingCreate pending;
+    {
+        std::lock_guard lock(mu_);
+        const auto it = pending_creates_.find(canon);
+        if (it == pending_creates_.end())
+            return;
+        pending = it->second;
+        pending_creates_.erase(it);
+        drop_child_locked(canon);
+    }
+    // URI-bound only � never remove_path by presentation spelling after a race.
+    if (content_ && !pending.uri.empty())
+        (void)content_->remove(pending.uri);
+}
+
+ContentOp Session::create_and_open(std::string_view drive_path, bool directory, HandleId& out)
+{
+    out = 0;
+    if (directory) {
+        const auto created = create_directory(drive_path);
+        if (created.status != DriveStatus::Ok)
+            return created;
+        const auto opened = open(drive_path, true, out);
+        if (opened == DriveStatus::Ok) {
+            ContentOp ok;
+            ok.status = DriveStatus::Ok;
+            return ok;
+        }
+        // Directory mkdir is not versioned on CMS/phone yet � prefer orphan over
+        // pathname delete that could remove a peer's replacement.
+        return session_fail(opened, "create_directory open failed");
+    }
+
+    const auto created = create_file(drive_path, true);
+    if (created.status != DriveStatus::Ok)
+        return created;
+    const auto opened = open(drive_path, true, out);
+    if (opened == DriveStatus::Ok) {
+        ContentOp ok;
+        ok.status = DriveStatus::Ok;
+        return ok;
+    }
+    rollback_orphan_create(drive_path);
+    return session_fail(opened, "create_file open failed");
 }
 
 ContentOp Session::create_directory(std::string_view drive_path)
@@ -1254,12 +1436,13 @@ ContentCommit Session::commit_from(const MutateTarget& target)
 ContentOp Session::mutate_via_uri(const MutateTarget& target, std::uint64_t offset, const void* data,
                                   std::size_t n)
 {
-    if (offset > std::numeric_limits<std::uint64_t>::max() - n)
+    const bool append = offset == std::numeric_limits<std::uint64_t>::max();
+    if (!append && n > 0 && offset > std::numeric_limits<std::uint64_t>::max() - n)
         return session_fail(DriveStatus::NotSupported, "overflow");
     const auto lease = lease_mount(target.mount_id);
     if (!lease || lease->authorization_epoch != target.authorization_epoch)
         return session_fail(DriveStatus::AccessDenied, "lease");
-    if (lease->availability == MountAvailability::Offline)
+    if (transport_down(lease->availability))
         return session_fail(DriveStatus::NotConnected);
     if (target.write_kind == HandleWriteKind::CreateOnly) {
         if (!lease->access.create)
@@ -1274,19 +1457,33 @@ ContentOp Session::mutate_via_uri(const MutateTarget& target, std::uint64_t offs
         return session_fail(DriveStatus::NotFound);
     auto op = content_->write(target.uri, offset, data, n, commit_from(target));
     if (op.status == DriveStatus::Ok) {
-        const auto end = offset + n;
-        std::lock_guard lock(mu_);
-        if (target.handle_id) {
-            const auto it = handles_.find(target.handle_id);
-            if (it != handles_.end()
-                && it->second.authorization_epoch == target.authorization_epoch) {
-                if (!it->second.size_known || end > it->second.size)
-                    it->second.size = end;
-                it->second.size_known = true;
+        // Append resolves EOF inside content's write_mu_; re-stat the stage for size.
+        std::uint64_t end = 0;
+        bool end_known = false;
+        if (append) {
+            const auto stt = content_->stat(target.uri);
+            if (stt.status == DriveStatus::Ok && stt.exists && stt.size_known) {
+                end = stt.size;
+                end_known = true;
             }
+        } else {
+            end = offset + n;
+            end_known = true;
         }
-        if (!target.drive_path.empty())
-            note_file_size_locked(target.drive_path, end, false);
+        if (end_known) {
+            std::lock_guard lock(mu_);
+            if (target.handle_id) {
+                const auto it = handles_.find(target.handle_id);
+                if (it != handles_.end()
+                    && it->second.authorization_epoch == target.authorization_epoch) {
+                    if (!it->second.size_known || end > it->second.size)
+                        it->second.size = end;
+                    it->second.size_known = true;
+                }
+            }
+            if (!target.drive_path.empty())
+                note_file_size_locked(target.drive_path, end, false);
+        }
     }
     if (!lease_still_valid(*lease))
         return session_fail(DriveStatus::AccessDenied, "stale");
@@ -1298,7 +1495,7 @@ ContentOp Session::set_size_via_uri(const MutateTarget& target, std::uint64_t si
     const auto lease = lease_mount(target.mount_id);
     if (!lease || lease->authorization_epoch != target.authorization_epoch)
         return session_fail(DriveStatus::AccessDenied, "lease");
-    if (lease->availability == MountAvailability::Offline)
+    if (transport_down(lease->availability))
         return session_fail(DriveStatus::NotConnected);
     if (target.write_kind == HandleWriteKind::CreateOnly) {
         if (!lease->access.create)
@@ -1329,7 +1526,7 @@ ContentOp Session::flush_via_uri(const MutateTarget& target)
     const auto lease = lease_mount(target.mount_id);
     if (!lease || lease->authorization_epoch != target.authorization_epoch)
         return session_fail(DriveStatus::AccessDenied, "lease");
-    if (lease->availability == MountAvailability::Offline)
+    if (transport_down(lease->availability))
         return session_fail(DriveStatus::NotConnected);
     if (target.write_kind == HandleWriteKind::CreateOnly) {
         if (!lease->access.create)
@@ -1344,8 +1541,40 @@ ContentOp Session::flush_via_uri(const MutateTarget& target)
         return session_fail(DriveStatus::NotFound);
     auto op = content_->flush(target.uri, commit_from(target));
     if (op.status == DriveStatus::Ok) {
+        auto size = op.size;
+        auto mtime = op.mtime_ms;
+        if (size && !mtime) {
+            // Observe committed mtime outside Session::mu_ (content may lock).
+            const auto stt = content_->stat(target.uri);
+            if (stt.status == DriveStatus::Ok && stt.exists && stt.mtime_ms)
+                mtime = *stt.mtime_ms;
+        }
         std::lock_guard lock(mu_);
         invalidate_path_cache_locked(target.drive_path);
+        // Advance the handle's opened version so a second Flush does not
+        // conflict with the size/mtime we just committed.
+        if (target.handle_id) {
+            const auto it = handles_.find(target.handle_id);
+            if (it != handles_.end()
+                && it->second.authorization_epoch == target.authorization_epoch) {
+                if (size) {
+                    it->second.size = *size;
+                    it->second.size_known = true;
+                    it->second.opened.size = *size;
+                    it->second.opened.size_known = true;
+                }
+                if (mtime) {
+                    it->second.mtime_ms = *mtime;
+                    it->second.opened.mtime_ms = *mtime;
+                    it->second.opened.mtime_known = true;
+                } else if (size) {
+                    it->second.opened.mtime_known = false;
+                    it->second.mtime_ms.reset();
+                }
+                if (it->second.write_kind == HandleWriteKind::CreateOnly)
+                    it->second.write_kind = HandleWriteKind::Overwrite;
+            }
+        }
     }
     if (!lease_still_valid(*lease))
         return session_fail(DriveStatus::AccessDenied, "stale");
@@ -1467,6 +1696,8 @@ ContentOp Session::write_handle(HandleId id, std::uint64_t offset, const void* d
         const auto it = handles_.find(id);
         if (it == handles_.end())
             return session_fail(DriveStatus::NotFound, "handle");
+        if (it->second.deleted)
+            return session_fail(DriveStatus::NotFound, "deleted");
         if (!it->second.writable || it->second.write_kind == HandleWriteKind::None)
             return session_fail(DriveStatus::AccessDenied, "handle");
         target.uri = it->second.uri;
@@ -1489,6 +1720,8 @@ ContentOp Session::set_size_handle(HandleId id, std::uint64_t size)
         const auto it = handles_.find(id);
         if (it == handles_.end())
             return session_fail(DriveStatus::NotFound, "handle");
+        if (it->second.deleted)
+            return session_fail(DriveStatus::NotFound, "deleted");
         if (!it->second.writable || it->second.write_kind == HandleWriteKind::None)
             return session_fail(DriveStatus::AccessDenied, "handle");
         target.uri = it->second.uri;
@@ -1511,6 +1744,8 @@ ContentOp Session::flush_handle(HandleId id)
         const auto it = handles_.find(id);
         if (it == handles_.end())
             return session_fail(DriveStatus::NotFound, "handle");
+        if (it->second.deleted)
+            return session_fail(DriveStatus::NotFound, "deleted");
         if (!it->second.writable || it->second.write_kind == HandleWriteKind::None)
             return session_fail(DriveStatus::AccessDenied, "handle");
         target.uri = it->second.uri;
@@ -1532,6 +1767,10 @@ ContentOp Session::remove_path(std::string_view drive_path)
     auto gate = gate_path_mutate(drive_path, false, false, true, false, resolved, lease);
     if (gate.status != DriveStatus::Ok)
         return gate;
+    // Mount roots are catalog bindings, not remote delete targets. CanDelete is
+    // not always called; enforce here too.
+    if (resolved.rel.empty() && resolved.kind == NodeKind::MountRoot)
+        return session_fail(DriveStatus::AccessDenied, "mount root");
     if (!content_)
         return session_fail(DriveStatus::NotFound);
     auto op = content_->remove(resolved.uri);
@@ -1542,16 +1781,59 @@ ContentOp Session::remove_path(std::string_view drive_path)
             std::lock_guard lock(mu_);
             pending_creates_.erase(canon);
             drop_child_locked(canon);
-            for (auto it = handles_.begin(); it != handles_.end();) {
-                if (path_is_under(it->second.drive_path, canon))
-                    it = handles_.erase(it);
-                else
-                    ++it;
-            }
+            // Do not erase open handles � WinFsp still owns FileContext until Close.
+            mark_handles_deleted_under(handles_, canon);
         }
     }
     if (!lease_still_valid(lease))
         return session_fail(DriveStatus::AccessDenied, "stale");
+    return op;
+}
+
+ContentOp Session::remove_handle(HandleId id)
+{
+    MutateTarget target;
+    {
+        std::lock_guard lock(mu_);
+        const auto it = handles_.find(id);
+        if (it == handles_.end())
+            return session_fail(DriveStatus::NotFound, "handle");
+        if (it->second.deleted)
+            return session_fail(DriveStatus::Ok); // already unlinked for this handle
+        if (it->second.rel.empty())
+            return session_fail(DriveStatus::AccessDenied, "mount root");
+        const auto entry = registry_.find(it->second.mount_id);
+        if (!entry || !entry->access.remove)
+            return session_fail(DriveStatus::AccessDenied, "remove");
+        if (transport_down(entry->availability))
+            return session_fail(DriveStatus::NotConnected);
+        if (entry->access.grant_epoch != it->second.authorization_epoch)
+            return session_fail(DriveStatus::AccessDenied, "stale");
+        target.uri = it->second.uri;
+        target.drive_path = it->second.drive_path;
+        target.mount_id = it->second.mount_id;
+        target.authorization_epoch = it->second.authorization_epoch;
+        target.opened = it->second.opened;
+        target.handle_id = id;
+    }
+    if (!content_)
+        return session_fail(DriveStatus::NotFound);
+    // Prefer URI identity from the open; pathname remove races with remote rename.
+    auto op = content_->remove(target.uri);
+    if (op.status == DriveStatus::Ok || op.status == DriveStatus::NotFound) {
+        std::string canon;
+        DriveStatus st = DriveStatus::Ok;
+        if (normalize_drive_path(target.drive_path, canon, st)) {
+            std::lock_guard lock(mu_);
+            pending_creates_.erase(canon);
+            drop_child_locked(canon);
+            mark_handles_deleted_under(handles_, canon);
+        }
+        // NotFound after we held the object is a successful delete-on-close from
+        // Windows' perspective (already gone); still keep the handle until Close.
+        op.status = DriveStatus::Ok;
+        op.detail.clear();
+    }
     return op;
 }
 

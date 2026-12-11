@@ -1,7 +1,10 @@
 #include "pm/vfs/drive/catalog.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <vector>
 
 namespace pm::vfs::drive {
 namespace {
@@ -20,6 +23,57 @@ std::string phone_drive_path(std::string_view peer, std::string_view mount)
 std::string phone_uri_prefix(std::string_view peer, std::string_view mount)
 {
     return "vfs://" + std::string(peer) + "/" + std::string(mount);
+}
+
+/// One path segment Explorer can show. Prefer the human label over a hash id.
+std::string phone_folder_segment(std::string_view label, std::string_view name)
+{
+    const std::string_view raw = label.empty() ? name : label;
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"'
+            || c == '<' || c == '>' || c == '|')
+            continue;
+        out.push_back(static_cast<char>(c));
+    }
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.'))
+        out.pop_back();
+    std::size_t start = 0;
+    while (start < out.size() && out[start] == ' ')
+        ++start;
+    if (start)
+        out.erase(0, start);
+    if (out.empty() || out == "." || out == "..")
+        out.assign(name.begin(), name.end());
+    return out;
+}
+
+void assign_phone_root_paths(std::vector<MountEntry>& entries)
+{
+    if (entries.size() == 1) {
+        entries[0].path.clear();
+        return;
+    }
+    std::vector<std::string> used;
+    for (auto& entry : entries) {
+        const auto slash = entry.uri_prefix.rfind('/');
+        const std::string mount = slash == std::string::npos ? entry.uri_prefix
+                                                             : entry.uri_prefix.substr(slash + 1);
+        std::string seg = phone_folder_segment(entry.label, mount);
+        std::string key = seg;
+        for (char& ch : key)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        int n = 2;
+        while (std::find(used.begin(), used.end(), key) != used.end()) {
+            seg = phone_folder_segment(entry.label, mount) + "-" + std::to_string(n++);
+            key = seg;
+            for (char& ch : key)
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        used.push_back(key);
+        entry.path = std::move(seg);
+    }
 }
 
 std::string cloud_binding_id(std::string_view name)
@@ -60,6 +114,42 @@ struct JsonFile {
 };
 
 JsonFile read_json_file(const std::filesystem::path& path);
+
+bool same_mount_name(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto ca = static_cast<unsigned char>(a[i]);
+        const auto cb = static_cast<unsigned char>(b[i]);
+        if (std::tolower(ca) != std::tolower(cb))
+            return false;
+    }
+    return true;
+}
+
+std::string row_mount_name(const nlohmann::json& row)
+{
+    if (row.is_string())
+        return row.get<std::string>();
+    if (row.is_object())
+        return row.value("name", "");
+    return {};
+}
+
+/// Spelling from the server list, when the user named a mount the default
+/// offer set would otherwise hide.
+std::string spelled_mount_row(const nlohmann::json& rows, std::string_view want)
+{
+    if (!rows.is_array() || want.empty())
+        return {};
+    for (const auto& row : rows) {
+        auto name = row_mount_name(row);
+        if (same_mount_name(name, want))
+            return name;
+    }
+    return {};
+}
 
 void publish_cms(MountRegistry& registry, CatalogLoadResult& r, const CmsMountOffer& offer,
                  bool at_volume_root)
@@ -105,9 +195,21 @@ bool add_cms(MountRegistry& registry, CatalogLoadResult& r,
     }
     std::vector<CmsMountOffer> offers;
     for (const auto& offer : cms_offers_from_mounts(rows)) {
-        if (!options.mount_name.empty() && offer.name != options.mount_name)
+        if (!options.mount_name.empty() && !same_mount_name(offer.name, options.mount_name))
             continue;
         offers.push_back(offer);
+    }
+    if (!options.mount_name.empty()) {
+        bool have = false;
+        for (const auto& offer : offers) {
+            if (same_mount_name(offer.name, options.mount_name))
+                have = true;
+        }
+        if (!have) {
+            auto spelled = spelled_mount_row(rows, options.mount_name);
+            if (!spelled.empty())
+                offers.push_back(CmsMountOffer{std::move(spelled), false});
+        }
     }
     const bool at_root = !options.include_phones && !options.include_computers && offers.size() == 1;
     for (const auto& offer : offers)
@@ -188,6 +290,7 @@ CatalogLoadResult load_catalog_from_profile(MountRegistry& registry,
     else if (cache.is_object())
         peers = &cache;
 
+    std::vector<MountEntry> phone_entries;
     if (options.include_phones && peers) {
         for (auto it = peers->begin(); it != peers->end(); ++it) {
             const std::string peer_id = it.key();
@@ -204,7 +307,9 @@ CatalogLoadResult load_catalog_from_profile(MountRegistry& registry,
                 const std::string name = row.value("name", "");
                 if (name.empty())
                     continue;
-                if (!options.mount_name.empty() && name != options.mount_name)
+                const std::string label = row.value("display_name", row.value("label", name));
+                if (!options.mount_name.empty() && !same_mount_name(name, options.mount_name)
+                    && !same_mount_name(label, options.mount_name))
                     continue;
                 const std::string kind = row.value("kind", "folder");
                 if (!kind.empty() && kind != "folder")
@@ -225,9 +330,11 @@ CatalogLoadResult load_catalog_from_profile(MountRegistry& registry,
                 e.id = std::move(mount_id);
                 e.path = std::move(drive_path);
                 e.uri_prefix = phone_uri_prefix(peer_id, name);
-                e.label = row.value("display_name", row.value("label", name));
-                e.availability = row.value("offline", false) ? MountAvailability::Offline
-                                                             : MountAvailability::Online;
+                e.label = label;
+                // Places may stamp offline:true when the phone was last seen
+                // away. That must not brick the letter — list/read discover
+                // reachability live. Runtime set_availability still applies.
+                e.availability = MountAvailability::Online;
                 e.access.list = true;
                 e.access.read = true;
                 if (row.contains("can") && row["can"].is_array()) {
@@ -263,11 +370,17 @@ CatalogLoadResult load_catalog_from_profile(MountRegistry& registry,
                     e.access.set_metadata = false;
                 }
                 e.folder_kind = true;
-                staging.upsert(std::move(e));
+                phone_entries.push_back(std::move(e));
                 ++r.phone_mounts;
             }
         }
     }
+    // A letter for one phone shows that phone's shared folders at the root.
+    // Several phones on one letter keep Devices/<id>/<mount>.
+    if (!options.include_cms && !options.include_computers && !options.peer_id.empty())
+        assign_phone_root_paths(phone_entries);
+    for (auto& entry : phone_entries)
+        staging.upsert(std::move(entry));
 
     if (options.include_computers) {
         const auto devices_file = read_json_file(config_dir / "lan" / "devices.json");

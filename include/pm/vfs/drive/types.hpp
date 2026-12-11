@@ -7,7 +7,13 @@
 
 namespace pm::vfs::drive {
 
-enum class MountAvailability { Online, Offline, Unknown };
+enum class MountAvailability {
+    Online,
+    /// Transport just failed; background dial in flight. Fail-fast like Offline.
+    Suspect,
+    Offline,
+    Unknown,
+};
 
 /// Catalog-driven tree node (no hardcoded Devices/Computers/Tanit facets).
 enum class NodeKind {

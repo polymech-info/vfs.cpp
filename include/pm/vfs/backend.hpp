@@ -39,6 +39,8 @@ struct WriteOptions {
     std::optional<std::int64_t> if_mtime_ms;
     /// When set, stream this local stage file instead of the @c bytes argument.
     std::string stage_path;
+    /// Client operation id for server ledger dedupe (`X-Tanit-Op`).
+    std::string operation_id;
 };
 
 struct OpResult {

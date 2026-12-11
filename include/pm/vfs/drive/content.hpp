@@ -51,6 +51,9 @@ struct ContentReadHints {
 struct ContentOp {
     DriveStatus status = DriveStatus::NotSupported;
     std::string detail;
+    /// Authoritative size after a successful write/flush when known.
+    std::optional<std::uint64_t> size;
+    std::optional<std::int64_t> mtime_ms;
 };
 
 /// What a handle observed at open, carried through write/flush into the commit.

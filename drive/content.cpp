@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cwctype>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -460,6 +461,13 @@ ContentRead LocalTreeContent::read(std::string_view uri, std::uint64_t offset, s
 void LocalTreeContent::enable_writes(const std::filesystem::path& config_dir)
 {
     write_layout_ = DriveWriteLayout::under(config_dir);
+    std::lock_guard lock(write_mu_);
+    for (auto& stage : load_recoverable_stages(*write_layout_)) {
+        const auto key = stage.record().uri;
+        if (key.empty() || stages_.count(key))
+            continue;
+        stages_.emplace(key, std::move(stage));
+    }
 }
 
 ContentOp LocalTreeContent::ok_op() const
@@ -531,7 +539,9 @@ ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, const Cont
     seed.authorization_epoch = commit.authorization_epoch;
     if (exists && (commit.expected.size_known || commit.expected.mtime_known)) {
         seed.opened = commit.expected;
+        seed.opened.expected_exists = true;
     } else if (exists) {
+        seed.opened.expected_exists = true;
         const auto sz = std::filesystem::file_size(path, ec);
         if (!ec) {
             seed.opened.size = sz;
@@ -542,8 +552,7 @@ ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, const Cont
             seed.opened.mtime_known = true;
         }
     } else {
-        seed.opened.size = 0;
-        seed.opened.size_known = true;
+        seed.opened.expected_exists = false;
     }
 
     std::string err;
@@ -604,6 +613,9 @@ ContentOp LocalTreeContent::write(std::string_view uri, std::uint64_t offset, co
     auto it = stages_.find(std::string(uri));
     if (it == stages_.end())
         return fail_op(DriveStatus::NotFound);
+    // UINT64_MAX = append at current stage EOF (WriteToEndOfFile).
+    if (offset == std::numeric_limits<std::uint64_t>::max())
+        offset = it->second.record().size;
     std::string err;
     if (!it->second.write_at(offset, data, n, err))
         return fail_op(DriveStatus::NotSupported, err);
@@ -651,6 +663,7 @@ ContentOp LocalTreeContent::flush(std::string_view uri, const ContentCommit& com
 
     if (!it->second.mark(WriteState::Staged, err))
         return fail_op(DriveStatus::NotSupported, err);
+    const auto staged_size = it->second.record().size;
     if (!it->second.commit_replace(path, err)) {
         const auto state = it->second.state();
         if (state == WriteState::Conflict)
@@ -658,7 +671,11 @@ ContentOp LocalTreeContent::flush(std::string_view uri, const ContentCommit& com
         return fail_op(DriveStatus::NotSupported, err);
     }
     stages_.erase(it);
-    return ok_op();
+    ContentOp op = ok_op();
+    op.size = staged_size;
+    if (const auto ms = local_mtime_ms(path))
+        op.mtime_ms = *ms;
+    return op;
 }
 
 ContentOp LocalTreeContent::remove(std::string_view uri)
@@ -865,6 +882,13 @@ RuntimeDriveContent::~RuntimeDriveContent() = default;
 void RuntimeDriveContent::enable_writes(const std::filesystem::path& config_dir)
 {
     write_layout_ = DriveWriteLayout::under(config_dir);
+    std::lock_guard lock(write_mu_);
+    for (auto& stage : load_recoverable_stages(*write_layout_)) {
+        const auto key = stage.record().uri;
+        if (key.empty() || stages_.count(key))
+            continue;
+        stages_.emplace(key, std::move(stage));
+    }
 }
 
 ContentOp RuntimeDriveContent::ok_op() const
@@ -998,9 +1022,11 @@ ContentOp RuntimeDriveContent::ensure_stage_locked(std::string_view uri, const C
     seed.authorization_epoch = commit.authorization_epoch;
     if (remote.exists && (commit.expected.size_known || commit.expected.mtime_known)) {
         seed.opened = commit.expected;
+        seed.opened.expected_exists = true;
         if (!seed.create_only && !(seed.opened.size_known && seed.opened.mtime_known))
             return fail_op(DriveStatus::AccessDenied, "overwrite needs size+mtime");
     } else if (remote.exists) {
+        seed.opened.expected_exists = true;
         if (remote.size_known) {
             seed.opened.size = remote.size;
             seed.opened.size_known = true;
@@ -1014,8 +1040,7 @@ ContentOp RuntimeDriveContent::ensure_stage_locked(std::string_view uri, const C
             return fail_op(DriveStatus::AccessDenied, "overwrite needs size+mtime");
         }
     } else {
-        seed.opened.size = 0;
-        seed.opened.size_known = true;
+        seed.opened.expected_exists = false;
     }
 
     std::string err;
@@ -1063,6 +1088,9 @@ ContentOp RuntimeDriveContent::write(std::string_view uri, std::uint64_t offset,
     auto it = stages_.find(std::string(uri));
     if (it == stages_.end())
         return fail_op(DriveStatus::NotFound);
+    // UINT64_MAX = append at current stage EOF (WriteToEndOfFile).
+    if (offset == std::numeric_limits<std::uint64_t>::max())
+        offset = it->second.record().size;
     std::string err;
     if (!it->second.write_at(offset, data, n, err))
         return fail_op(DriveStatus::NotSupported, err);
@@ -1108,6 +1136,7 @@ ContentOp RuntimeDriveContent::flush(std::string_view uri, const ContentCommit& 
 
     pm::vfs::WriteOptions opts;
     opts.stage_path = it->second.record().stage_path.string();
+    opts.operation_id = it->second.record().operation_id;
     opts.exclusive = it->second.record().create_only;
     opts.overwrite = !opts.exclusive;
     if (!opts.exclusive) {
@@ -1120,6 +1149,7 @@ ContentOp RuntimeDriveContent::flush(std::string_view uri, const ContentCommit& 
     }
 
     PeerGate gate(uri);
+    const auto staged_size = it->second.record().size;
     const auto written = runtime_->open_write(uri, opts, {});
     if (written.error) {
         const auto st = status_from_vfs(written.error);
@@ -1133,7 +1163,13 @@ ContentOp RuntimeDriveContent::flush(std::string_view uri, const ContentCommit& 
     std::filesystem::remove(it->second.record().stage_path, ec);
     stages_.erase(it);
     invalidate_streams(peer_of_uri(std::string(uri)));
-    return ok_op();
+    ContentOp op = ok_op();
+    op.size = staged_size;
+    if ((written.node.metadata_valid & pm::vfs::META_MTIME) != 0)
+        op.mtime_ms = written.node.mtime;
+    else if ((written.node.metadata_valid & pm::vfs::META_SIZE) != 0)
+        op.size = written.node.size;
+    return op;
 }
 
 ContentOp RuntimeDriveContent::remove(std::string_view uri)
@@ -1174,6 +1210,7 @@ ContentOp RuntimeDriveContent::rename(std::string_view from, std::string_view to
                 return fail_op(DriveStatus::NotSupported, err);
             pm::vfs::WriteOptions opts;
             opts.stage_path = it->second.record().stage_path.string();
+            opts.operation_id = it->second.record().operation_id;
             opts.exclusive = it->second.record().create_only;
             opts.overwrite = !opts.exclusive;
             if (!opts.exclusive) {

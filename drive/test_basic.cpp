@@ -522,6 +522,80 @@ BasicTestReport run_basic_tests()
         expect(checks, "cms_filter_home",
                filtered.cms_mounts == 1 && only_home.registry().find("cloud:home").has_value()
                    && !only_home.registry().find("cloud:library"));
+        Session named;
+        CatalogOptions soft;
+        soft.mount_name = "software";
+        soft.include_phones = false;
+        soft.include_computers = false;
+        const auto explicit_sw = load_catalog_from_profile(named.registry(), tmp, soft);
+        const auto sw = named.registry().find("cloud:software");
+        expect(checks, "cms_explicit_software",
+               explicit_sw.cms_mounts == 1 && sw && sw->path.empty() && !sw->access.create
+                   && !sw->access.remove && !named.registry().find("cloud:home"),
+               explicit_sw.detail);
+        Session missing;
+        CatalogOptions nope;
+        nope.mount_name = "no-such-mount";
+        nope.include_phones = false;
+        nope.include_computers = false;
+        const auto absent = load_catalog_from_profile(missing.registry(), tmp, nope);
+        expect(checks, "cms_explicit_missing", absent.ok && missing.registry().list().empty(),
+               absent.detail);
+    }
+
+    {
+        const auto tmp = fs::temp_directory_path() / "tanit-drive-phone-root";
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp / "lan", ec);
+        std::ofstream(tmp / "lan" / "phone-mounts-cache.json") << R"({
+  "peers": {
+    "phone-deadbeefdeadbeef": [
+      {"name":"downloads","label":"Downloads","kind":"folder"},
+      {"name":"f25f96f6ec3bd482454b67cce06c25d7e","label":"DCIM","kind":"folder"},
+      {"name":"mic","kind":"audio"}
+    ]
+  }
+})";
+        Session flat;
+        CatalogOptions opts;
+        opts.include_cms = false;
+        opts.include_computers = false;
+        opts.peer_id = "phone-deadbeefdeadbeef";
+        const auto loaded = load_catalog_from_profile(flat.registry(), tmp, opts);
+        const auto dcim = flat.registry().find("phone-deadbeefdeadbeef:f25f96f6ec3bd482454b67cce06c25d7e");
+        const auto downloads = flat.registry().find("phone-deadbeefdeadbeef:downloads");
+        const auto listed = flat.list("");
+        expect(checks, "phone_letter_root",
+               loaded.phone_mounts == 2 && dcim && dcim->path == "DCIM"
+                   && dcim->uri_prefix == "vfs://phone-deadbeefdeadbeef/f25f96f6ec3bd482454b67cce06c25d7e"
+                   && downloads && downloads->path == "Downloads"
+                   && listed.status == DriveStatus::Ok && listed.entries().size() == 2,
+               loaded.detail);
+        Session one;
+        opts.mount_name = "dcim";
+        const auto only = load_catalog_from_profile(one.registry(), tmp, opts);
+        const auto only_dcim = one.registry().find("phone-deadbeefdeadbeef:f25f96f6ec3bd482454b67cce06c25d7e");
+        expect(checks, "phone_letter_one_folder",
+               only.phone_mounts == 1 && only_dcim && only_dcim->path.empty(), only.detail);
+        Session stale;
+        CatalogOptions stale_opts;
+        stale_opts.include_cms = false;
+        stale_opts.include_computers = false;
+        stale_opts.peer_id = "phone-deadbeefdeadbeef";
+        std::ofstream(tmp / "lan" / "phone-mounts-cache.json") << R"({
+  "peers": {
+    "phone-deadbeefdeadbeef": [
+      {"name":"downloads","label":"Downloads","kind":"folder","offline":true}
+    ]
+  }
+})";
+        (void)load_catalog_from_profile(stale.registry(), tmp, stale_opts);
+        const auto stale_dl = stale.registry().find("phone-deadbeefdeadbeef:downloads");
+        expect(checks, "phone_cache_offline_still_online",
+               stale_dl && stale_dl->availability == MountAvailability::Online
+                   && stale_dl->path.empty(),
+               stale_dl ? stale_dl->path : "missing");
     }
 
     // RuntimeDriveContent + OverlayContent (fake vfs backend, no network).
@@ -638,8 +712,7 @@ BasicTestReport run_basic_tests()
         JournalRecord seed;
         seed.uri = "vfs://phone-fixture/pictures/a.jpg";
         seed.drive_path = "Devices/phone-fixture/pictures/a.jpg";
-        seed.opened.size = 0;
-        seed.opened.size_known = true;
+        seed.create_only = true;
         auto stage = WriteStage::create(layout, seed, err);
         expect(checks, "write_stage_create", stage.has_value(), err);
         if (stage) {
@@ -694,6 +767,33 @@ BasicTestReport run_basic_tests()
         const auto flushed = content->flush("vfs://home/inbox/new.txt");
         expect(checks, "local_flush", flushed.status == DriveStatus::Ok, flushed.detail);
         expect(checks, "local_on_disk", fs::exists(tree / "cms" / "inbox" / "new.txt", ec));
+
+        // Durable stage recovery: crash after write, before flush → reopen stages.
+        {
+            const char recovery_body[] = "recover-me";
+            expect(checks, "recover_create",
+                   content->create_file("vfs://home/inbox/recover.txt", true).status
+                       == DriveStatus::Ok);
+            expect(checks, "recover_write",
+                   content
+                       ->write("vfs://home/inbox/recover.txt", 0, recovery_body,
+                               sizeof(recovery_body) - 1)
+                       .status
+                       == DriveStatus::Ok);
+            // Drop in-memory stages; journals + .stage files remain under cfg.
+            content = std::make_shared<LocalTreeContent>();
+            content->bind("vfs://home", tree / "cms");
+            content->enable_writes(cfg);
+            const auto recovered_read = content->read("vfs://home/inbox/recover.txt", 0, 64);
+            expect(checks, "recover_stage_bytes",
+                   recovered_read.status == DriveStatus::Ok
+                       && std::string(recovered_read.bytes.begin(), recovered_read.bytes.end())
+                           == recovery_body);
+            expect(checks, "recover_flush",
+                   content->flush("vfs://home/inbox/recover.txt").status == DriveStatus::Ok);
+            expect(checks, "recover_on_disk",
+                   fs::exists(tree / "cms" / "inbox" / "recover.txt", ec));
+        }
 
         const auto overwrite =
             content->write("vfs://home/inbox/note.txt", 0, "X", 1);

@@ -29,8 +29,10 @@ struct CmsMountOffer {
 
 /// `GET /api/vfs/mounts` rows. `home` is the user mount. A row with
 /// `shared: true` or `access: "read"` is a shared read-only mount. Bare names
-/// from the server vfs config (models, software, machines, …) are not offered.
-/// `home` is always included.
+/// from the server vfs config (models, software, machines, ...) are not
+/// offered on a letter that did not ask for them. An explicit mount name
+/// publishes that one row, read-only unless it is home. `home` is always
+/// included when no name was requested.
 [[nodiscard]] std::vector<CmsMountOffer> cms_offers_from_mounts(const nlohmann::json& rows);
 
 [[nodiscard]] inline bool cms_mount_writable(std::string_view name)

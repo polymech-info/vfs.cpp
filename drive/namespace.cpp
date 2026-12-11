@@ -279,7 +279,7 @@ MountSelector parse_mount_selector(std::string_view raw)
         if (part == 0) {
             if (!equals_ascii_ci(seg, "Devices")) {
                 sel.ok = false;
-                sel.err = "expected phone-…, vfs://phone-…/…, or Devices/phone-…";
+                sel.err = "expected --cms <name>, --phone <id>, phone-<id>, or vfs://phone-<id>/<mount>";
                 return sel;
             }
         } else if (part == 1) {
@@ -298,7 +298,7 @@ MountSelector parse_mount_selector(std::string_view raw)
 
     if (peer.empty() || !is_phone_authority(peer)) {
         sel.ok = false;
-        sel.err = "expected phone-… authority";
+        sel.err = "expected a phone-<id>";
         return sel;
     }
     sel.peer = std::move(peer);
