@@ -18,10 +18,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <ctime>
 #include <exception>
 #include <fstream>
 #include <thread>
 #include <map>
+#include <vector>
 #include <nlohmann/json.hpp>
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -29,6 +31,9 @@
 #endif
 #include <windows.h>
 #else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -115,6 +120,7 @@ std::string to_generic(const std::filesystem::path& path)
 }
 
 void use_backends();
+bool skip_conflict_copy(std::string_view rel, const FilterSpec& filter);
 
 bool prepare_root(std::string_view spec, std::string& uri, Endpoint& endpoint, std::string& err)
 {
@@ -530,6 +536,8 @@ bool scan_tree(const std::string& root, const FilterSpec& filter, Tree& out,
                 err = "a file name cannot be used";
                 return false;
             }
+            if (skip_conflict_copy(rel, filter))
+                continue;
             const auto placed = folded.emplace(fold_key(rel), rel);
             if (!placed.second && placed.first->second != rel) {
                 err = "a file name cannot be used";
@@ -747,10 +755,453 @@ bool hold_for_test(const char* phase, const std::string& pair_id, std::string& e
     return false;
 }
 
+bool skip_conflict_copy(std::string_view rel, const FilterSpec& filter)
+{
+    const auto slash = rel.find_last_of('/');
+    const std::string_view leaf = slash == std::string_view::npos ? rel : rel.substr(slash + 1);
+    if (leaf.find(".sync-conflict-") == std::string_view::npos)
+        return false;
+    const bool asked = !filter.include.empty()
+        || std::any_of(filter.rules.begin(), filter.rules.end(), [](const FilterSpec::Rule& rule) {
+               return rule.enabled && rule.include;
+           });
+    if (!asked)
+        return true;
+    return !filter_choice(rel, false, filter).take;
+}
+
+std::string child_uri(const std::string& root, const std::string& rel)
+{
+    if (remote_spec(root)) {
+        std::string dest = root;
+        if (dest.empty() || dest.back() != '/')
+            dest.push_back('/');
+        dest.append(rel);
+        return dest;
+    }
+    return to_generic(from_utf8(root) / from_utf8(rel));
+}
+
+std::string utc_stamp()
+{
+    const std::time_t now = std::time(nullptr);
+    std::tm fields{};
+#if defined(_WIN32)
+    if (gmtime_s(&fields, &now) != 0)
+        return "00000000T000000Z";
+#else
+    if (gmtime_r(&now, &fields) == nullptr)
+        return "00000000T000000Z";
+#endif
+    char buf[32];
+    if (std::strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &fields) == 0)
+        return "00000000T000000Z";
+    return buf;
+}
+
+std::string conflict_leaf(std::string_view rel, char side, std::string_view stamp, int extra)
+{
+    const auto slash = rel.find_last_of('/');
+    const std::string base(slash == std::string_view::npos ? rel : rel.substr(slash + 1));
+    std::string stem = base;
+    std::string ext;
+    const auto dot = base.find_last_of('.');
+    if (dot != std::string::npos && dot != 0) {
+        stem = base.substr(0, dot);
+        ext = base.substr(dot);
+    }
+    std::string name = stem + ".sync-conflict-";
+    name.push_back(side);
+    name.push_back('-');
+    name.append(stamp);
+    if (extra > 0)
+        name += "-" + std::to_string(extra);
+    name += ext;
+    return name;
+}
+
+std::string trim_line(std::string text)
+{
+    if (!text.empty() && text.back() == '\r')
+        text.pop_back();
+    return text;
+}
+
+bool write_reservation(const std::filesystem::path& note, const std::string& rel, char side, const std::string& name)
+{
+    std::ofstream out(note, std::ios::binary | std::ios::trunc);
+    if (!out)
+        return false;
+    out << rel << '\n' << side << '\n' << name << '\n';
+    out.flush();
+    return static_cast<bool>(out);
+}
+
+void clear_reservation(const std::filesystem::path& config_dir, const std::string& pair)
+{
+    std::error_code ec;
+    std::filesystem::remove(config_dir / "vfs" / "sync-pairs" / pair / "conflict.txt", ec);
+}
+
+bool park_loser(const std::filesystem::path& config_dir, const std::string& pair,
+                const std::string& loser_root, const std::string& rel, char side, std::string& err)
+{
+    const auto note = config_dir / "vfs" / "sync-pairs" / pair / "conflict.txt";
+    std::string reserved;
+    {
+        std::ifstream in(note);
+        std::string saved_rel;
+        std::string saved_side;
+        std::string saved_name;
+        if (std::getline(in, saved_rel) && std::getline(in, saved_side) && std::getline(in, saved_name)) {
+            saved_rel = trim_line(std::move(saved_rel));
+            saved_side = trim_line(std::move(saved_side));
+            saved_name = trim_line(std::move(saved_name));
+            if (saved_rel == rel && saved_side.size() == 1 && saved_side[0] == side && safe_rel(saved_name))
+                reserved = std::move(saved_name);
+        }
+    }
+    const std::string loser = child_uri(loser_root, rel);
+    const auto place = [&](const std::string& name) { return child_uri(loser_root, name); };
+    const auto keep = [&](const std::string& name) {
+        const auto copied = copy_file(
+            loser, place(name), {}, [] { return Queue::external_cancel().load(); },
+            CopyWriteMode::Create, false, {});
+        if (copied)
+            return 1;
+        if (copied.error().cancelled)
+            err = "stopped";
+        if (issue_code(copied.error()) == Issue::Exists)
+            return 0;
+        return -1;
+    };
+    if (!reserved.empty()) {
+        const ObservedEntry parked = observe_entry(place(reserved));
+        if (parked.presence == Presence::Present)
+            return true;
+        if (parked.presence == Presence::Unknown)
+            return false;
+        return keep(reserved) == 1;
+    }
+    const std::string stamp = utc_stamp();
+    const auto slash = rel.find_last_of('/');
+    const std::string parent = slash == std::string::npos ? std::string{} : rel.substr(0, slash);
+    for (int extra = 0; extra < 16; ++extra) {
+        const std::string leaf = conflict_leaf(rel, side, stamp, extra);
+        const std::string name = parent.empty() ? leaf : parent + "/" + leaf;
+        if (!safe_rel(name))
+            continue;
+        const ObservedEntry there = observe_entry(place(name));
+        if (there.presence == Presence::Present)
+            continue;
+        if (there.presence == Presence::Unknown)
+            return false;
+        if (!write_reservation(note, rel, side, name))
+            return false;
+        const int kept = keep(name);
+        if (kept == 1)
+            return true;
+        std::error_code ec;
+        std::filesystem::remove(note, ec);
+        if (kept == 0)
+            continue;
+        return false;
+    }
+    return false;
+}
+
+std::uint64_t mix_text(std::string_view text)
+{
+    std::uint64_t hash = 14695981039346656037ull;
+    for (unsigned char ch : text)
+        hash = (hash ^ ch) * 0x100000001b3ull;
+    return hash;
+}
+
+std::string hex16(std::uint64_t value)
+{
+    static constexpr char k_digits[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 15; i >= 0; --i) {
+        out[static_cast<std::size_t>(i)] = k_digits[value & 0xf];
+        value >>= 4;
+    }
+    return out;
+}
+
+enum class LockTake { Held, Busy, Failed };
+
+struct HeldLock;
+void unlock_held(HeldLock& held);
+
+struct HeldLock {
+#if defined(_WIN32)
+    HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+#endif
+    std::filesystem::path path_file;
+
+    HeldLock() = default;
+    HeldLock(const HeldLock&) = delete;
+    HeldLock& operator=(const HeldLock&) = delete;
+    HeldLock(HeldLock&& other) noexcept
+        : path_file(std::move(other.path_file))
+    {
+#if defined(_WIN32)
+        handle = other.handle;
+        other.handle = INVALID_HANDLE_VALUE;
+#else
+        fd = other.fd;
+        other.fd = -1;
+#endif
+    }
+    HeldLock& operator=(HeldLock&& other) noexcept
+    {
+        if (this == &other)
+            return *this;
+        unlock_held(*this);
+        path_file = std::move(other.path_file);
+#if defined(_WIN32)
+        handle = other.handle;
+        other.handle = INVALID_HANDLE_VALUE;
+#else
+        fd = other.fd;
+        other.fd = -1;
+#endif
+        return *this;
+    }
+};
+
+void unlock_held(HeldLock& held)
+{
+#if defined(_WIN32)
+    if (held.handle == INVALID_HANDLE_VALUE)
+        return;
+    OVERLAPPED overlapped{};
+    UnlockFileEx(held.handle, 0, 1, 0, &overlapped);
+    CloseHandle(held.handle);
+    held.handle = INVALID_HANDLE_VALUE;
+#else
+    if (held.fd < 0)
+        return;
+    ::flock(held.fd, LOCK_UN);
+    ::close(held.fd);
+    held.fd = -1;
+#endif
+}
+
+LockTake take_lock(const std::filesystem::path& file, bool block, HeldLock& held, std::string& err)
+{
+#if defined(_WIN32)
+    held.handle = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (held.handle == INVALID_HANDLE_VALUE) {
+        err = "a folder lock could not be opened";
+        return LockTake::Failed;
+    }
+    OVERLAPPED overlapped{};
+    DWORD flags = LOCKFILE_EXCLUSIVE_LOCK;
+    if (!block)
+        flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    if (LockFileEx(held.handle, flags, 0, 1, 0, &overlapped))
+        return LockTake::Held;
+    const DWORD code = GetLastError();
+    CloseHandle(held.handle);
+    held.handle = INVALID_HANDLE_VALUE;
+    if (!block && code == ERROR_LOCK_VIOLATION)
+        return LockTake::Busy;
+    err = "a folder lock could not be opened";
+    return LockTake::Failed;
+#else
+    held.fd = ::open(file.c_str(), O_RDWR | O_CREAT, 0600);
+    if (held.fd < 0) {
+        err = "a folder lock could not be opened";
+        return LockTake::Failed;
+    }
+    const int op = block ? LOCK_EX : (LOCK_EX | LOCK_NB);
+    if (::flock(held.fd, op) == 0)
+        return LockTake::Held;
+    const int code = errno;
+    ::close(held.fd);
+    held.fd = -1;
+    if (!block && (code == EWOULDBLOCK || code == EAGAIN))
+        return LockTake::Busy;
+    err = "a folder lock could not be opened";
+    return LockTake::Failed;
+#endif
+}
+
+struct RootLocks {
+    std::filesystem::path gate;
+    HeldLock guard;
+    bool guard_held = false;
+    std::vector<HeldLock> roots;
+
+    RootLocks() = default;
+    RootLocks(const RootLocks&) = delete;
+    RootLocks& operator=(const RootLocks&) = delete;
+
+    ~RootLocks() { release(); }
+
+    void release_guard()
+    {
+        if (!guard_held)
+            return;
+        unlock_held(guard);
+        guard_held = false;
+    }
+
+    void release()
+    {
+        if (!roots.empty() || guard_held) {
+            if (!gate.empty() && !guard_held) {
+                std::string ignored;
+                if (take_lock(gate / "guard.lock", true, guard, ignored) == LockTake::Held)
+                    guard_held = true;
+            }
+            for (HeldLock& held : roots) {
+                std::error_code ec;
+                if (!held.path_file.empty())
+                    std::filesystem::remove(held.path_file, ec);
+                unlock_held(held);
+            }
+            roots.clear();
+        }
+        release_guard();
+    }
+
+    bool acquire(const std::filesystem::path& config_dir,
+                 const std::filesystem::path& left,
+                 const std::filesystem::path& right,
+                 std::string& err)
+    {
+        std::vector<std::filesystem::path> ours;
+        const auto add = [&](const std::filesystem::path& path) {
+            if (path.empty())
+                return;
+            const std::filesystem::path id = path_identity(path);
+            if (std::find(ours.begin(), ours.end(), id) == ours.end())
+                ours.push_back(id);
+        };
+        add(left);
+        add(right);
+        if (ours.empty())
+            return true;
+        std::sort(ours.begin(), ours.end());
+        gate = config_dir / "vfs" / "sync-roots";
+        std::error_code ec;
+        std::filesystem::create_directories(gate, ec);
+        if (ec) {
+            err = "a folder lock could not be opened";
+            return false;
+        }
+        for (;;) {
+            if (Queue::external_cancel().load()) {
+                err = "stopped";
+                return false;
+            }
+            if (take_lock(gate / "guard.lock", true, guard, err) != LockTake::Held)
+                return false;
+            guard_held = true;
+            bool blocked = false;
+            std::filesystem::directory_iterator it(gate, ec);
+            const std::filesystem::directory_iterator end;
+            if (ec) {
+                err = "a folder lock could not be opened";
+                release();
+                return false;
+            }
+            for (; !ec && it != end; it.increment(ec)) {
+                const std::filesystem::directory_entry& entry = *it;
+                std::error_code kind_ec;
+                if (!entry.is_directory(kind_ec) || kind_ec)
+                    continue;
+                const auto path_file = entry.path() / "path.txt";
+                const auto lock_file = entry.path() / "root.lock";
+                std::error_code exists_ec;
+                if (!std::filesystem::exists(path_file, exists_ec))
+                    continue;
+                HeldLock probe;
+                const LockTake took = take_lock(lock_file, false, probe, err);
+                if (took == LockTake::Failed) {
+                    release();
+                    return false;
+                }
+                if (took == LockTake::Held) {
+                    unlock_held(probe);
+                    continue;
+                }
+                std::ifstream in(path_file);
+                std::string text;
+                std::getline(in, text);
+                text = trim_line(std::move(text));
+                if (text.empty()) {
+                    blocked = true;
+                    break;
+                }
+                const std::filesystem::path theirs = path_identity(from_utf8(text));
+                for (const std::filesystem::path& mine : ours) {
+                    if (directory_contains(mine, theirs) || directory_contains(theirs, mine)) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (blocked)
+                    break;
+            }
+            if (ec) {
+                err = "a folder lock could not be opened";
+                release();
+                return false;
+            }
+            if (!blocked)
+                break;
+            release_guard();
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+        for (const std::filesystem::path& mine : ours) {
+            const std::string id = hex16(mix_text(mine.generic_string()));
+            const auto dir = gate / id;
+            std::filesystem::create_directories(dir, ec);
+            if (ec) {
+                err = "a folder lock could not be opened";
+                release();
+                return false;
+            }
+            HeldLock held;
+            const LockTake took = take_lock(dir / "root.lock", false, held, err);
+            if (took != LockTake::Held) {
+                if (err.empty())
+                    err = "another sync is using this folder";
+                release();
+                return false;
+            }
+            const auto path_file = dir / "path.txt";
+            std::ofstream out(path_file, std::ios::binary | std::ios::trunc);
+            out << mine.generic_string() << '\n';
+            out.flush();
+            if (!out) {
+                unlock_held(held);
+                err = "a folder lock could not be opened";
+                release();
+                return false;
+            }
+            held.path_file = path_file;
+            roots.push_back(std::move(held));
+        }
+        release_guard();
+        return true;
+    }
+};
+
 } // namespace
 
-TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
+TwoWayReport run_two_way(TransferRequest req, const TwoWayOptions& options)
 {
+    const bool dry_run = options.dry_run;
+    const bool conflict_newer = options.conflict_newer;
     TwoWayReport out;
     out.dry_run = dry_run;
     if (req.sources.size() != 1 || req.dest.empty()) {
@@ -767,10 +1218,6 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
     out.pair_id = pair_id(left, right);
     if (out.pair_id.empty()) {
         out.err = "a pair id could not be made";
-        return out;
-    }
-    if (conflict_newer) {
-        out.err = "keeping the older file is not available yet";
         return out;
     }
     if (remote_spec(root_a) || remote_spec(root_b)) {
@@ -809,6 +1256,12 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         out.err = "the archive sits inside a synced folder";
         return out;
     }
+    RootLocks root_locks;
+    const auto local_root = [](const std::string& root) {
+        return remote_spec(root) ? std::filesystem::path{} : from_utf8(root);
+    };
+    if (!root_locks.acquire(config_dir, local_root(root_a), local_root(root_b), out.err))
+        return out;
     media::fs::JournalState baseline;
     const auto archive_file = config_dir / "vfs" / "sync-pairs" / out.pair_id / "archive.bin";
     PairArchive archive;
@@ -837,7 +1290,7 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         return out;
 
     SyncPolicy policy;
-    policy.allow_delete = false;
+    policy.allow_delete = options.allow_delete;
     policy.conflict_newer = conflict_newer;
     policy.verify = req.policy.verify_dest;
     policy.scans_ok = true;
@@ -922,6 +1375,22 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
             && ((presence_a == Presence::Absent) != (presence_b == Presence::Absent))
             && previous != nullptr;
     }
+    int delete_count = 0;
+    for (const auto& [rel, item] : plan) {
+        (void)rel;
+        if (item.decision.action == Action::DeleteA || item.decision.action == Action::DeleteB)
+            ++delete_count;
+    }
+    const int delete_cap = options.max_delete < 0 ? 0 : options.max_delete;
+    if (!options.allow_delete || delete_count > delete_cap) {
+        for (auto& [rel, item] : plan) {
+            (void)rel;
+            if (item.decision.action != Action::DeleteA && item.decision.action != Action::DeleteB)
+                continue;
+            item.decision.action = Action::Deferred;
+            item.delete_pending = true;
+        }
+    }
 
     std::uint64_t copy_total = 0;
     for (const auto& [rel, item] : plan) {
@@ -1000,7 +1469,22 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
                 source = &side_a.at(rel);
             if (!to_b && item.have_b)
                 source = &side_b.at(rel);
-            if (item.decision.preserve_loser || !source || source->observation.kind == EntryKind::Link
+            if (item.decision.preserve_loser && !dry_run) {
+                if (!source || source->observation.kind != EntryKind::File) {
+                    ++out.conflicts;
+                    break;
+                }
+                const char side = to_b ? 'b' : 'a';
+                const std::string& loser_root = to_b ? root_b : root_a;
+                if (!park_loser(config_dir, out.pair_id, loser_root, rel, side, out.err)) {
+                    if (out.err == "stopped")
+                        return out;
+                    ++out.conflicts;
+                    out.err.clear();
+                    break;
+                }
+            }
+            if (!source || source->observation.kind == EntryKind::Link
                 || source->observation.kind == EntryKind::Other) {
                 ++out.conflicts;
                 break;
@@ -1146,6 +1630,8 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
                 }
             }
             archive.record(rel, to_side(now_a.observation), to_side(now_b.observation));
+            if (item.decision.preserve_loser)
+                clear_reservation(config_dir, out.pair_id);
             if (!persist(out.err)) {
                 ++out.failed;
                 if (out.err.empty())
@@ -1178,9 +1664,85 @@ TwoWayReport run_two_way(TransferRequest req, bool dry_run, bool conflict_newer)
         }
         case Action::DeleteA:
         case Action::DeleteB:
-            ++out.deletions_pending;
             break;
         }
+    }
+
+    for (auto it = plan.rbegin(); it != plan.rend(); ++it) {
+        const std::string& rel = it->first;
+        Planned& item = it->second;
+        if (item.decision.action != Action::DeleteA && item.decision.action != Action::DeleteB)
+            continue;
+        if (Queue::external_cancel().load()) {
+            out.err = "stopped";
+            return out;
+        }
+        const bool on_a = item.decision.action == Action::DeleteA;
+        const std::string& target_root = on_a ? root_a : root_b;
+        const std::string& other_root = on_a ? root_b : root_a;
+        const Observation expected = on_a ? item.a : item.b;
+        if (remote_spec(target_root) || remote_spec(other_root)) {
+            ++out.deletions_pending;
+            continue;
+        }
+        const std::string target = child_uri(target_root, rel);
+        const std::string other = child_uri(other_root, rel);
+        if (dry_run) {
+            ++out.deleted;
+            continue;
+        }
+        const ObservedEntry now = observe_entry(target);
+        if (now.presence == Presence::Unknown) {
+            ++out.deletions_pending;
+            continue;
+        }
+        if (now.presence == Presence::Absent) {
+            archive.forget(rel);
+            if (!persist(out.err)) {
+                ++out.failed;
+                if (out.err.empty())
+                    out.err = "the folders changed and the archive was not saved";
+                return out;
+            }
+            ++out.deleted;
+            continue;
+        }
+        if (compare_observation(now.observation, expected) != Comparison::Same) {
+            ++out.conflicts;
+            continue;
+        }
+        const ObservedEntry other_now = observe_entry(other);
+        if (other_now.presence != Presence::Absent) {
+            ++out.conflicts;
+            continue;
+        }
+        if (expected.kind != EntryKind::File && expected.kind != EntryKind::Directory) {
+            ++out.conflicts;
+            continue;
+        }
+        std::error_code remove_ec;
+        if (expected.kind == EntryKind::Directory && !std::filesystem::is_empty(from_utf8(target), remove_ec)) {
+            ++out.deletions_pending;
+            continue;
+        }
+        std::filesystem::remove(from_utf8(target), remove_ec);
+        if (remove_ec) {
+            if (expected.kind == EntryKind::Directory) {
+                ++out.deletions_pending;
+                continue;
+            }
+            ++out.failed;
+            out.err = remove_ec.message().empty() ? "the file could not be deleted" : remove_ec.message();
+            return out;
+        }
+        archive.forget(rel);
+        if (!persist(out.err)) {
+            ++out.failed;
+            if (out.err.empty())
+                out.err = "the folders changed and the archive was not saved";
+            return out;
+        }
+        ++out.deleted;
     }
 
     if (!hold_for_test("before_archive_flush", out.pair_id, out.err))
@@ -1230,6 +1792,7 @@ std::string two_way_report_to_json(const TwoWayReport& report)
         {"copiedBtoA", report.copied_b_to_a},
         {"unchanged", report.unchanged},
         {"recorded", report.recorded},
+        {"deleted", report.deleted},
         {"deletionsPending", report.deletions_pending},
         {"deferred", report.deferred},
         {"conflicts", report.conflicts},

@@ -8,7 +8,8 @@
 **Tests:** `tanit-drive test basic` · `tanit-drive test accept` (live home vs `SERVER_URL`) · `tanit-drive test-cms`.  
 **Next:** Explorer timestamps (`SetBasicInfo` / touch); Failed/Conflict recovery UI; durable OpLedger; WinFsp conformance suite (`winfsp/tst` against a fixture letter).  
 **Verdict:** Catalog-driven facade holds. Commit identity remains **size + mtime** (check-then-upload on CMS; phone `if_size`+`if_mtime`).  
-**Reads with:** `pm-pics/server/docs/fuse-server.md`, `packages/server.cpp/docs/tanit-mesh.md`, this package’s `README.md` / `docs/sync.md`, WinFsp MEMFS + rclone VFS cache.
+**Reads with:** `pm-pics/server/docs/fuse-server.md`, `packages/server.cpp/docs/tanit-mesh.md`, this package’s `README.md` / `docs/sync.md`, WinFsp MEMFS + rclone VFS cache.  
+**Review packet:** §16. Keeping the older file, `--delete` / `--max-delete`, and overlapping local roots landed on 2026-12-11. Still open: folders that are not local, mandatory content hashes, and splitting `copy.cpp`. `docs/todos.md` lists the same items.
 
 Places and `cp` are discrete operations. Explorer expects **stateful handles**, random access, and reliable write completion. WinFsp is the Windows face; Tanit owns the storage semantics.
 
@@ -704,3 +705,62 @@ The MSIX does not contain the MSI and does not install or modify kernel drivers.
 | Loose `winfsp-x64.dll` / `winfsp-x64.sys` next to the exe | No | No |
 
 Redistribution grant in the WinFsp license is the unmodified installer, plus linking the DLL under the FLOSS exception. Commercial terms for Tanit are still an open product decision (§2, §12). GPLv3 for `tanit-drive`, BSD-3-Clause for the shared VFS libraries. If Store certification rejects the sidecar, `FEATURE_FUSE_DRIVE` already keeps it out of that build.
+
+---
+
+## 16. Review packet — sync and copy, after the local two-way pass
+
+Spec: `docs/sync.md`. Style target: `docs/cpp-style.md` (“Possible file organization”). Same list: `docs/todos.md`, “Not this slice”.
+
+Green on the rebuilt CLI, 2026-12-11, after keeping the older file, the delete cap, and the shared-root lock. Re-run these before changing the items below.
+
+| Command | What it holds |
+|---|---|
+| `npm run test:vfs-sync` | One-way if-newer, rules, `--verify`, and local `sync --two-way`: pair lock, one-sided copy, archive checkpoint, dry-run leaves the archive bytes, both-sides conflict keeps both files, a one-sided delete stays pending. `--conflict newer` keeps the older bytes in `report.sync-conflict-a-<UTC>.pdf` on the losing side and does not copy that file across. A second conflict does not overwrite the first name. Equal mtimes stay a conflict. `--delete` with `--max-delete 0` deletes nothing. A count inside the cap deletes the survivor, including an empty directory after its file. A count above the cap deletes nothing and still leaves the copies. The same folder, a nested folder, a junction, and an archive inside either folder are refused. A junction on one side is skipped. |
+| `npm run test:vfs-concurrency` | `TANIT_VFS_SYNC_HOLD` is visible in `run-ipc list`. The reversed pair waits on the same `pair.lock`. A kill before copy leaves the destination alone. A file created after the scan is a conflict. Two disjoint pairs both copy. A kill before the archive flush does not copy the file again on restart. `sync A B` held after the scan blocks `sync A C` until the first releases; the second then copies. |
+
+An absent path keeps `Observation`’s default kind, `Other`. Callers must read `Presence` before that kind. `src/client/ops/twoway.cpp` does this on the destination check. A review that treats default `Other` as a real file type will refuse every new file.
+
+### Keeping the older file
+
+`--conflict newer` is `TwoWayOptions::conflict_newer` on `run_two_way` (`src/client/ops/twoway.cpp`). `both_modified` in `src/client/ops/reconcile.cpp` sets `preserve_loser` when both sides are modified files, both mtimes are known, and the mtimes differ. The later mtime wins. Equal mtimes, a missing mtime, and delete-versus-modify stay conflicts and do not copy.
+
+The loser is copied, create-only, onto the losing side before the winner replaces it. The name keeps the extension: `report.sync-conflict-a-20261203T223000Z.pdf`. If that name exists, a short counter is added. An existing conflict file is not overwritten. The reserved name is `config_dir/vfs/sync-pairs/<pair-id>/conflict.txt`. A later run of the same reservation, when that file is already present, copies the winner and does not write a second conflict file. A finished resolution removes the reservation. Later scans skip `*.sync-conflict-*` unless an include rule asks for them. `test:vfs-sync` covers the winner, the loser bytes, a second name, and equal mtimes.
+
+A crash after the loser is preserved and before the winner is copied is the reservation path above. That crash is not in the suite.
+
+### `--delete` / `--max-delete`
+
+`sync --delete` sets `TwoWayOptions::allow_delete`. `--max-delete N` is the cap (default 0). `sync` without `--two-way` rejects `--delete`. The planner emits `DeleteA` / `DeleteB` only when `allow_delete` is set. If the planned count is above the cap, every delete becomes pending and the copies in that plan still run. `apply_delete_cap` in `reconcile.cpp` remains the planner self-test (`tanit-cli test core reconcile`).
+
+A local delete runs only when a fresh stat still matches the scanned observation, the other side is still absent, and a directory is empty. Directory entries are removed after their children. The pair archive forgets the path after the unlink. A remote root leaves the delete pending. One-sided delete with no `--delete` is unchanged: the survivor stays, the empty side stays empty. `test:vfs-sync` covers cap 0, one delete inside the cap, two deletes above a cap of 1, and a directory removed after its file.
+
+### Folders that are not local
+
+`prepare_root` accepts a local directory and a `vfs://` directory. SSH, FTP, MTP, and `archive:` return `two-way sync of this location is not available yet`. Two `vfs://` paths on the same mount are refused when one contains the other. Two different `vfs://` mounts are not refused there, and no suite copies between them. `docs/sync.md` leaves remote folders out of this slice.
+
+Drive and sync on one URI stay separate open items: “Invalidate on local sync/`cp` observations” and “Concurrent sync + Drive write conflict test” in §11.
+
+### Two pairs that share a root
+
+`pair.lock` is one OS lock per pair id (`src/client/ops/pair_archive.cpp`, `config_dir/vfs/sync-pairs/<pair-id>/pair.lock`). `sync A B` and `sync B A` share it. `test:vfs-concurrency` holds that, and it holds that two disjoint pairs both copy.
+
+Local roots are also locked for the whole run, in sorted canonical order, before `pair.lock`. The lock files are `config_dir/vfs/sync-roots/<hash>/root.lock`, with the canonical path in `path.txt`. A live lock whose path is the same folder, or inside it, blocks the new run. A lock whose owner has exited is ignored. Remote roots are not locked. `test:vfs-concurrency` holds `sync A B` after the scan and checks that `sync A C` does not scan until the first releases.
+
+### Mandatory content hashes
+
+A hash of every file is out of scope (`docs/sync.md`, “Out of scope”). `--verify` is the opt-in byte compare. `test:vfs-sync` covers it on a one-way copy. Remote success is backend success plus the size check when the size is known.
+
+Both sides changed, same size and mtime, different bytes: with `--verify`, `reconcile` asks for a byte compare and does not record agreement; without it, the result is a conflict. The planner self-test names both. A content change that leaves size and mtime untouched stays invisible until some other check reads the bytes. Do not add a mandatory content id to the pair archive or to the drive commit (drive commit stays size + mtime, §4).
+
+### Splitting `copy.cpp`
+
+Target layout, `docs/cpp-style.md`:
+
+```text
+transfer/plan.cpp  copy.cpp  move.cpp  commit.cpp  verify.cpp
+queue/queue.cpp    worker.cpp  conflict.cpp
+sync/reconcile.cpp state.cpp   journal.cpp
+```
+
+Landed: the ops API returns `Result`, stats return `FileObservation`, exclusive temps are `TempFile`. The long paths in `src/client/ops/copy.cpp` still accumulate an `Attempt` and finish into `Result` (`copy_local_resume`, `deliver_local_to_vfs`, `dest_stat`). Split along that layout. Do not add a second backend registry or a new interface per call site.

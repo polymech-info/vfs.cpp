@@ -105,7 +105,7 @@ std::uint64_t phone_sync_start(const PhoneSyncRequest& request, std::string& err
         }
 
         if (request.two_way) {
-            const TwoWayReport report = run_two_way(std::move(req), false, false);
+            const TwoWayReport report = run_two_way(std::move(req), {});
             const auto copied = static_cast<std::uint64_t>(report.copied_a_to_b + report.copied_b_to_a);
             finish(slot, report.ok, report.err, copied);
         } else {

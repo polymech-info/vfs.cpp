@@ -300,7 +300,7 @@ An unresolved conflict is its own status, not an I/O failure. The JSON report in
 
 Extend `npm run test:vfs-sync`. Old cases keep `TANIT_VFS_PERSIST=0`. New cases use a fresh `--config-dir` and `TANIT_VFS_PERSIST=1`. The planner cases call `reconcile` with observations and do not need a phone, SSH, or a temp tree.
 
-Milestone 1 is `tanit-cli test core reconcile`. It checks the decision table. Milestone 2 stores both observations in `config_dir/vfs/sync-pairs/<pair-id>/archive.bin` and holds `pair.lock`. `sync --two-way` locks the pair, then scans two local folders and copies one-sided changes. A failed scan writes nothing. The same folder, a nested folder, a junction, and an archive inside either folder are refused. Finished copies are checkpointed, so a stopped run keeps those archive records. A dry-run does not change the archive bytes. `--conflict newer` is refused until the older file is kept. A file that appears on the destination after the scan is left alone. Deletes stay pending. Remote folders are not in this slice.
+Milestone 1 is `tanit-cli test core reconcile`. It checks the decision table. Milestone 2 stores both observations in `config_dir/vfs/sync-pairs/<pair-id>/archive.bin` and holds `pair.lock`. `sync --two-way` locks the pair, then scans two local folders and copies one-sided changes. A failed scan writes nothing. The same folder, a nested folder, a junction, and an archive inside either folder are refused. Finished copies are checkpointed, so a stopped run keeps those archive records. A dry-run does not change the archive bytes. `--conflict newer` keeps the older file on the losing side, then copies the winner. Equal mtimes stay conflicts. `--delete` deletes only when `--max-delete` accepts the whole planned set; otherwise the deletes stay pending. Two local pairs that share a root run one at a time. A file that appears on the destination after the scan is left alone. Remote folders are not in this slice.
 
 One-way behavior stays green: if-newer, rules, leftover `.part`, `--verify`, copy-into-child, junction, empty dest, reget prefix, filtered delete, journal.
 
@@ -316,15 +316,15 @@ Archive:
 Deletes:
 
 - [ ] Delete on A, edit on B: conflict, B's bytes stay.
-- [ ] Delete on A, B unchanged, no `--delete`: B stays, A stays empty, the archive entry stays, the report counts a pending deletion.
+- [x] Delete on A, B unchanged, no `--delete`: B stays, A stays empty, the archive entry stays, the report counts a pending deletion.
 - [ ] Intent recorded, target replaced before restart: intent cancelled, conflict reported.
 - [ ] The deleting side recreates the file before recovery: intent cancelled.
-- [ ] Planned deletes above `--max-delete`: zero deletes.
-- [ ] One scan fails or the root is missing: zero copies that depend on absence, zero deletes.
+- [x] Planned deletes above `--max-delete`: zero deletes.
+- [x] One scan fails or the root is missing: zero copies that depend on absence, zero deletes.
 
 Conflicts and recovery:
 
-- [ ] A second conflict does not overwrite `report.sync-conflict-b-<time>.pdf`.
+- [x] A second conflict does not overwrite `report.sync-conflict-b-<time>.pdf`.
 - [ ] Crash after the loser is preserved and before the winner is copied: resume copies the winner into the reserved name's pair.
 - [ ] Crash after the copy and before the archive append, then the destination is edited: conflict, not a blind recopy.
 - [ ] Archive append fails: the run journal remains, and the report says the folders moved and the archive did not.
@@ -333,9 +333,9 @@ Types and processes:
 
 - [ ] File versus directory is a conflict.
 - [ ] An empty directory on one side is created on the other.
-- [ ] A link is not followed.
-- [ ] A second `tanit-cli` for the same pair blocks on `pair.lock`.
-- [ ] The destination changes between plan and commit: the copy does not replace the unexpected bytes.
+- [x] A link is not followed.
+- [x] A second `tanit-cli` for the same pair blocks on `pair.lock`.
+- [x] The destination changes between plan and commit: the copy does not replace the unexpected bytes.
 
 ## Timestamps on a copy
 
