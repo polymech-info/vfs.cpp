@@ -37,7 +37,7 @@ No SMB, WebDAV, or second pairing system. Dial, pins, tokens, and `allow_peer` s
 |---|---|
 | Shared phone folders | One letter; phones under **Devices**; each phone’s published folder mounts as children |
 | Another computer’s Tanit shares | Same letter under **Computers** |
-| CMS VFS | Same letter under **Cloud** bindings (`home`, `models`, `software`, …) |
+| CMS VFS | Same letter under **Cloud**. `home` is writable. A server row marked `shared` or `access: read` is offered read-only. Names from the service `vfs.json` (`models`, `software`, `machines`, …) are not published just because `GET /api/vfs/mounts` lists them. Gated by `FEATURE_FUSE_DRIVE_CMS` (on for `dev` and `release-debug`). |
 
 One letter. Catalog-driven bindings (no hardcoded facet roots). Offline peers keep last binding names and mark the subtree unavailable — never as empty folders that look deletable. Live `audio` / `video` mounts do not appear (`kind: folder` only).
 
@@ -56,9 +56,9 @@ T:\
       share\
   Cloud\
     home\
-    models\
-    software\
 ```
+
+`home` is always offered and is the only writable CMS mount. A future shared mount appears as another child of `Cloud` and stays read-only.
 
 | Binding path (example) | URI prefix |
 |---|---|
@@ -405,12 +405,12 @@ Prove architecture without remote mutation risk.
 - [x] `tanit-drive test basic` + `npm run test:fuse:basic`
 - [x] `tanit-drive driver status` probes WinFsp without linking it (UIA ensure later, same pattern as `cert-ui-driver` / Store MSIX)
 - [x] `DriveContent` + `LocalTreeContent` list/read under mounts (fixture stand-in for Runtime)
-- [x] Profile catalog: CMS home/models/software + Places `phone-mounts-cache.json` + desktop peers
+- [x] Profile catalog: CMS `home` (writable) + optional shared read-only offers from `vfs/drive/cms-mounts.json` + Places `phone-mounts-cache.json` + desktop peers
 - [x] CLI `catalog` / `ls` / `read` + `--fixture-bind`
 - [x] `test:fuse:cms` / `test:fuse:android` (fixture + profile; live dial later)
 - [x] `RuntimeDriveContent` + `OverlayContent` (fixture overlay wins over Runtime)
 - [x] `tanit-drive` registers node (phone) Runtime backend with PeerBook hooks (DPAPI); `--no-runtime` for fixture-only
-- [ ] ~~Register CMS Runtime backend~~ **deferred** (oauth packaging; letter `include_cms=false`; fixtures cover CMS)
+- [x] CMS on the letter when `FEATURE_FUSE_DRIVE_CMS` is on (`dev`, `release-debug`). `tanit-drive` uses `SERVER_URL` and `TANIT_ACCESS_TOKEN` / `SERVER_TOKEN` — not the desktop OAuth session. `home` is writable; shared mounts are read-only. `--no-cms` hides Cloud. Store presets leave the flag off.
 - [x] WinFsp read-only callbacks + `tanit-drive mount --letter T` (Ctrl+C / `tanit-drive stop`)
 - [x] NTSTATUS map (`winfsp_status`) for P0 statuses
 - [x] `test:fuse:letter` closed harness — default `--fixture` local tree; live phone via `TANIT_FUSE_FIXTURE=0`

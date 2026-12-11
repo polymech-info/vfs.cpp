@@ -219,6 +219,39 @@ void Session::note_file_size_locked(std::string_view canon, std::uint64_t size, 
     reindex_cache_locked(it->second);
 }
 
+void Session::note_directory_locked(std::string_view canon) const
+{
+    erase_listing_locked(canon);
+    const auto leaf = leaf_name(canon);
+    if (leaf.empty())
+        return;
+    const auto it = list_cache_.find(path_fold_key(parent_path(canon)));
+    if (it == list_cache_.end() || !it->second.snapshot)
+        return;
+    const auto key = filename_fold_key(leaf);
+    std::vector<DirEntry> next(*it->second.snapshot);
+    auto found = next.end();
+    for (auto entry = next.begin(); entry != next.end(); ++entry) {
+        if (filename_fold_key(entry->name) == key) {
+            found = entry;
+            break;
+        }
+    }
+    DirEntry dir;
+    if (found != next.end())
+        dir = *found;
+    else
+        dir.name = std::string(leaf);
+    dir.is_dir = true;
+    dir.size.reset();
+    if (found != next.end())
+        *found = std::move(dir);
+    else
+        next.push_back(std::move(dir));
+    it->second.snapshot = std::make_shared<const std::vector<DirEntry>>(std::move(next));
+    reindex_cache_locked(it->second);
+}
+
 void Session::drop_child_locked(std::string_view canon) const
 {
     erase_listing_locked(canon);
@@ -347,6 +380,35 @@ std::size_t Session::list_flights() const
 {
     std::lock_guard lock(mu_);
     return list_inflight_.size();
+}
+
+std::string Session::spelled_path(std::string_view drive_path) const
+{
+    std::string normalized;
+    DriveStatus status = DriveStatus::Ok;
+    if (!normalize_filesystem_path(drive_path, normalized, status) || normalized.empty())
+        return {};
+    std::string spelled;
+    std::size_t i = 0;
+    while (i < normalized.size()) {
+        const auto slash = normalized.find('/', i);
+        const auto part = normalized.substr(
+            i, slash == std::string::npos ? std::string::npos : slash - i);
+        i = slash == std::string::npos ? normalized.size() : slash + 1;
+        if (part.empty())
+            return {};
+        const std::string probe = spelled.empty() ? std::string(part) : spelled + "/" + std::string(part);
+        if (const auto mount = registry_.find_path(probe)) {
+            spelled = mount->path;
+            continue;
+        }
+        if (const auto child = cached_child(probe)) {
+            spelled = spelled.empty() ? child->name : spelled + "/" + child->name;
+            continue;
+        }
+        spelled = probe;
+    }
+    return spelled;
 }
 
 LookupResult Session::lookup_child(std::string_view drive_path) const
@@ -1153,6 +1215,27 @@ ContentOp Session::create_file(std::string_view drive_path, bool exclusive)
                                        PendingCreate{resolved.uri, resolved.mount_id,
                                                      lease.authorization_epoch});
             note_file_size_locked(canon, 0, true);
+        }
+    }
+    return op;
+}
+
+ContentOp Session::create_directory(std::string_view drive_path)
+{
+    ResolvedPath resolved;
+    MountLease lease;
+    auto gate = gate_path_mutate(drive_path, true, false, false, false, resolved, lease);
+    if (gate.status != DriveStatus::Ok)
+        return gate;
+    if (!content_)
+        return session_fail(DriveStatus::NotFound);
+    auto op = content_->create_directory(resolved.uri);
+    if (op.status == DriveStatus::Ok) {
+        std::string canon;
+        DriveStatus status = DriveStatus::Ok;
+        if (normalize_drive_path(drive_path, canon, status)) {
+            std::lock_guard lock(mu_);
+            note_directory_locked(canon);
         }
     }
     return op;

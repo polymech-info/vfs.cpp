@@ -50,10 +50,10 @@ bool uri_prefix_valid(std::string_view uri_prefix, std::string& err)
 
 bool drive_path_valid(std::string_view path, std::string& err)
 {
-    if (path.empty()) {
-        err = "empty drive path";
-        return false;
-    }
+    // Empty path is the volume root. A letter that publishes one mount uses it
+    // so the files sit on the letter itself.
+    if (path.empty())
+        return true;
     if (path.front() == '/' || path.back() == '/') {
         err = "drive path must not be absolute or trailing-slash";
         return false;
@@ -82,7 +82,11 @@ bool drive_path_valid(std::string_view path, std::string& err)
 
 bool path_is_strict_prefix(std::string_view a, std::string_view b)
 {
-    if (a.empty() || b.size() <= a.size())
+    // The volume root contains every other path. A longer binding still wins
+    // in longest_prefix, so a root mount does not steal Devices\… or Cloud\….
+    if (a.empty())
+        return !b.empty();
+    if (b.size() <= a.size())
         return false;
     if (!equals_ascii_ci(b.substr(0, a.size()), a))
         return false;

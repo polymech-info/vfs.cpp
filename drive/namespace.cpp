@@ -191,6 +191,9 @@ void rewrite_cli_shorthand(std::string& buf)
 {
     if (equals_ascii_ci(full, prefix))
         return {};
+    // Volume-root mount: the whole drive path is the remote relative path.
+    if (prefix.empty())
+        return std::string(full);
     if (full.size() <= prefix.size() || full[prefix.size()] != '/')
         return {};
     return std::string(full.substr(prefix.size() + 1));
@@ -220,6 +223,41 @@ MountSelector parse_mount_selector(std::string_view raw)
     if (!normalize_drive_path(raw, path, st) || path.empty()) {
         sel.ok = false;
         sel.err = st == DriveStatus::InvalidName ? "invalid path" : "empty path";
+        return sel;
+    }
+
+    // vfs://home and Cloud/home are CMS offers. A bare home is the user mount.
+    // Phone selectors stay Devices/phone-… after the CLI rewrite.
+    if (equals_ascii_ci(path, "home") || equals_ascii_ci(path, "Cloud")
+        || path.size() > 6 && equals_ascii_ci(path.substr(0, 6), "Cloud/")) {
+        sel.cms = true;
+        std::string rest = equals_ascii_ci(path, "home") ? std::string("home")
+            : (equals_ascii_ci(path, "Cloud") ? std::string() : path.substr(6));
+        std::string mount;
+        std::string rel;
+        std::size_t i = 0;
+        int part = 0;
+        while (i < rest.size()) {
+            while (i < rest.size() && rest[i] == '/')
+                ++i;
+            const std::size_t start = i;
+            while (i < rest.size() && rest[i] != '/')
+                ++i;
+            if (start == i)
+                continue;
+            const std::string seg = rest.substr(start, i - start);
+            if (part == 0) {
+                mount = seg;
+                ascii_lower_inplace(mount);
+            } else {
+                if (!rel.empty())
+                    rel.push_back('/');
+                rel.append(seg);
+            }
+            ++part;
+        }
+        sel.mount = std::move(mount);
+        sel.rel = std::move(rel);
         return sel;
     }
 
@@ -297,6 +335,19 @@ ResolvedPath Namespace::resolve(std::string_view drive_path) const
         return r;
 
     if (path.empty()) {
+        if (registry_) {
+            if (const auto exact = registry_->find_path("")) {
+                r.ok = true;
+                r.status = DriveStatus::Ok;
+                r.kind = NodeKind::MountRoot;
+                r.mount_id = exact->id;
+                r.uri_prefix = exact->uri_prefix;
+                r.uri = exact->uri_prefix;
+                r.authorization_epoch = exact->access.grant_epoch;
+                r.is_dir = true;
+                return r;
+            }
+        }
         r.ok = true;
         r.status = DriveStatus::Ok;
         r.kind = NodeKind::SyntheticDirectory;
@@ -373,7 +424,9 @@ std::vector<DirEntry> Namespace::list(std::string_view drive_path) const
     // Volume root or synthetic directory: next path component from bindings.
     std::unordered_set<std::string> seen;
     for (const auto& m : registry_->list()) {
-        std::string_view rest = m.path;
+        // Copy. string::substr returns a temporary, and a string_view to it
+        // dies before the child name is built — short names like "home" come out empty.
+        std::string rest(m.path);
         if (!path.empty()) {
             if (!path_is_strict_prefix(path, m.path) && !equals_ascii_ci(path, m.path))
                 continue;

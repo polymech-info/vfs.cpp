@@ -39,6 +39,8 @@ struct MountSelector {
     std::string peer;
     std::string mount;
     std::string rel;
+    /// `home`, `vfs://home`, or `Cloud/home` — a CMS offer, not a phone.
+    bool cms = false;
     bool ok = false;
     std::string err;
 };

@@ -142,6 +142,10 @@ public:
     /// True when any catalog mount grants create/overwrite/remove/rename.
     [[nodiscard]] bool any_mount_writable() const;
 
+    /// Catalog and listed-directory spelling for @p drive_path. Unknown components
+    /// keep the spelling that was passed in. Empty when the path is not a drive path.
+    [[nodiscard]] std::string spelled_path(std::string_view drive_path) const;
+
     /// Look up a child name from a recently listed parent (case-insensitive).
     [[nodiscard]] LookupResult lookup_child(std::string_view drive_path) const;
     [[nodiscard]] std::optional<DirEntry> cached_child(std::string_view drive_path) const;
@@ -160,6 +164,7 @@ public:
 
     /// Content mutations (MountAccess gated). WinFsp letter uses these when mounts are writable.
     [[nodiscard]] ContentOp create_file(std::string_view drive_path, bool exclusive);
+    [[nodiscard]] ContentOp create_directory(std::string_view drive_path);
     [[nodiscard]] ContentOp write_path(std::string_view drive_path, std::uint64_t offset,
                                        const void* data, std::size_t n);
     [[nodiscard]] ContentOp set_size(std::string_view drive_path, std::uint64_t size);
@@ -216,6 +221,7 @@ private:
     void invalidate_path_cache_locked(std::string_view drive_path) const;
     /// Copy the parent snapshot and set this file's size. Clears mtime so stat refetches it.
     void note_file_size_locked(std::string_view canon, std::uint64_t size, bool exact) const;
+    void note_directory_locked(std::string_view canon) const;
     void drop_child_locked(std::string_view canon) const;
     void move_child_locked(std::string_view from_canon, std::string_view to_canon) const;
     void note_pending_create_locked(std::string drive_path, PendingCreate pending);

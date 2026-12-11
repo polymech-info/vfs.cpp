@@ -52,50 +52,143 @@ std::string computer_uri_prefix(std::string_view peer)
     return "vfs://" + std::string(peer) + "/share";
 }
 
-void add_cms(MountRegistry& registry, CatalogLoadResult& r)
+enum class JsonKind { Missing, Invalid, Value };
+
+struct JsonFile {
+    JsonKind kind = JsonKind::Missing;
+    nlohmann::json value;
+};
+
+JsonFile read_json_file(const std::filesystem::path& path);
+
+void publish_cms(MountRegistry& registry, CatalogLoadResult& r, const CmsMountOffer& offer,
+                 bool at_volume_root)
 {
-    for (const char* name : {"home", "models", "software"}) {
-        MountEntry e;
-        e.id = cloud_binding_id(name);
-        e.path = cloud_drive_path(name);
-        e.uri_prefix = cloud_uri_prefix(name);
-        e.label = name;
-        e.availability = MountAvailability::Online;
-        e.access.list = true;
-        e.access.read = true;
-        e.folder_kind = true;
-        registry.upsert(std::move(e));
-        ++r.cms_mounts;
+    if (offer.name.empty())
+        return;
+    MountEntry e;
+    e.id = cloud_binding_id(offer.name);
+    // A letter that exists only for one CMS mount shows that mount's files
+    // at the root. Phones and several cloud mounts keep Cloud/<name>.
+    e.path = at_volume_root ? std::string{} : cloud_drive_path(offer.name);
+    e.uri_prefix = cloud_uri_prefix(offer.name);
+    e.label = offer.name;
+    e.availability = MountAvailability::Online;
+    e.access.list = true;
+    e.access.read = true;
+    if (offer.writable && cms_mount_writable(offer.name)) {
+        e.access.create = true;
+        e.access.overwrite = true;
+        e.access.remove = true;
+        e.access.rename = true;
     }
+    e.folder_kind = true;
+    registry.upsert(std::move(e));
+    ++r.cms_mounts;
 }
 
-nlohmann::json read_json(const std::filesystem::path& path)
+bool add_cms(MountRegistry& registry, CatalogLoadResult& r,
+             const std::filesystem::path& config_dir, const CatalogOptions& options)
+{
+    const auto cached = read_json_file(config_dir / "vfs" / "drive" / "cms-mounts.json");
+    if (cached.kind == JsonKind::Invalid) {
+        r.detail = "cms-mounts.json is malformed";
+        return false;
+    }
+    nlohmann::json rows = nlohmann::json::array();
+    if (cached.kind == JsonKind::Value) {
+        if (cached.value.is_array())
+            rows = cached.value;
+        else if (cached.value.is_object() && cached.value.contains("mounts")
+                 && cached.value["mounts"].is_array())
+            rows = cached.value["mounts"];
+    }
+    std::vector<CmsMountOffer> offers;
+    for (const auto& offer : cms_offers_from_mounts(rows)) {
+        if (!options.mount_name.empty() && offer.name != options.mount_name)
+            continue;
+        offers.push_back(offer);
+    }
+    const bool at_root = !options.include_phones && !options.include_computers && offers.size() == 1;
+    for (const auto& offer : offers)
+        publish_cms(registry, r, offer, at_root);
+    return true;
+}
+
+JsonFile read_json_file(const std::filesystem::path& path)
 {
     std::ifstream in(path);
     if (!in)
         return {};
-    auto j = nlohmann::json::parse(in, nullptr, false);
-    return j.is_discarded() ? nlohmann::json{} : j;
+    auto parsed = nlohmann::json::parse(in, nullptr, false);
+    if (parsed.is_discarded())
+        return JsonFile{JsonKind::Invalid, {}};
+    return JsonFile{JsonKind::Value, std::move(parsed)};
 }
 
 } // namespace
+
+std::vector<CmsMountOffer> cms_offers_from_mounts(const nlohmann::json& rows)
+{
+    std::vector<CmsMountOffer> offers;
+    bool saw_home = false;
+    const auto take = [&](const nlohmann::json& row) {
+        std::string name;
+        bool shared = false;
+        if (row.is_string())
+            name = row.get<std::string>();
+        else if (row.is_object()) {
+            name = row.value("name", "");
+            shared = row.value("shared", false);
+            if (!shared) {
+                const std::string access = row.value("access", "");
+                shared = access == "read" || access == "readonly";
+            }
+        }
+        if (name.empty() || name.find('/') != std::string::npos || name.find('\\') != std::string::npos)
+            return;
+        if (name == "home") {
+            if (saw_home)
+                return;
+            saw_home = true;
+            offers.push_back(CmsMountOffer{"home", true});
+            return;
+        }
+        if (shared)
+            offers.push_back(CmsMountOffer{std::move(name), false});
+    };
+    if (rows.is_array()) {
+        for (const auto& row : rows)
+            take(row);
+    }
+    if (!saw_home)
+        offers.insert(offers.begin(), CmsMountOffer{"home", true});
+    return offers;
+}
 
 CatalogLoadResult load_catalog_from_profile(MountRegistry& registry,
                                            const std::filesystem::path& config_dir,
                                            CatalogOptions options)
 {
     CatalogLoadResult r;
-    if (options.include_cms)
-        add_cms(registry, r);
+    MountRegistry staging;
+    try {
+    if (options.include_cms && !add_cms(staging, r, config_dir, options))
+        return r;
 
-    const auto cache = read_json(config_dir / "lan" / "phone-mounts-cache.json");
+    const auto cache_file = read_json_file(config_dir / "lan" / "phone-mounts-cache.json");
+    if (cache_file.kind == JsonKind::Invalid) {
+        r.detail = "phone-mounts-cache.json is malformed";
+        return r;
+    }
+    const auto& cache = cache_file.value;
     const nlohmann::json* peers = nullptr;
     if (cache.is_object() && cache.contains("peers") && cache["peers"].is_object())
         peers = &cache["peers"];
     else if (cache.is_object())
         peers = &cache;
 
-    if (peers) {
+    if (options.include_phones && peers) {
         for (auto it = peers->begin(); it != peers->end(); ++it) {
             const std::string peer_id = it.key();
             if (peer_id.rfind("phone-", 0) != 0)
@@ -137,21 +230,27 @@ CatalogLoadResult load_catalog_from_profile(MountRegistry& registry,
                                                              : MountAvailability::Online;
                 e.access.list = true;
                 e.access.read = true;
-                // Phone node advertises conditional replace (if_size+if_mtime).
-                // Overwrite is gated on that; CMS stays RO until it does too.
                 if (row.contains("can") && row["can"].is_array()) {
                     bool can_write = false;
                     bool can_delete = false;
+                    bool can_mkdir = false;
                     for (const auto& c : row["can"]) {
-                        if (c == "write" || c == "mkdir")
+                        if (!c.is_string())
+                            continue;
+                        if (c == "write")
                             can_write = true;
-                        if (c == "delete" || c == "write")
+                        else if (c == "mkdir")
+                            can_mkdir = true;
+                        else if (c == "delete")
                             can_delete = true;
                     }
-                    if (can_write) {
+                    // mkdir is create. overwrite and rename require the write
+                    // capability, which the phone node backs with if_size+if_mtime.
+                    if (can_write || can_mkdir)
                         e.access.create = true;
-                        e.access.overwrite = true; // phone CommitGuard MustMatchVersion
-                        e.access.rename = true;    // same-peer relocate
+                    if (can_write) {
+                        e.access.overwrite = true;
+                        e.access.rename = true;
                     }
                     if (can_delete)
                         e.access.remove = true;
@@ -164,14 +263,19 @@ CatalogLoadResult load_catalog_from_profile(MountRegistry& registry,
                     e.access.set_metadata = false;
                 }
                 e.folder_kind = true;
-                registry.upsert(std::move(e));
+                staging.upsert(std::move(e));
                 ++r.phone_mounts;
             }
         }
     }
 
     if (options.include_computers) {
-        const auto devices = read_json(config_dir / "lan" / "devices.json");
+        const auto devices_file = read_json_file(config_dir / "lan" / "devices.json");
+        if (devices_file.kind == JsonKind::Invalid) {
+            r.detail = "devices.json is malformed";
+            return r;
+        }
+        const auto& devices = devices_file.value;
         if (devices.is_object() && devices.contains("devices") && devices["devices"].is_array()) {
             for (const auto& row : devices["devices"]) {
                 if (!row.is_object())
@@ -211,12 +315,19 @@ CatalogLoadResult load_catalog_from_profile(MountRegistry& registry,
                     e.access.rename = false;
                 }
                 e.folder_kind = true;
-                registry.upsert(std::move(e));
+                staging.upsert(std::move(e));
                 ++r.computers;
             }
         }
     }
 
+    } catch (const std::exception& ex) {
+        r.ok = false;
+        r.detail = ex.what();
+        return r;
+    }
+    for (auto entry : staging.list())
+        registry.upsert(std::move(entry));
     r.ok = true;
     r.detail = "cms=" + std::to_string(r.cms_mounts) + " phones=" + std::to_string(r.phones)
         + " phone_mounts=" + std::to_string(r.phone_mounts)

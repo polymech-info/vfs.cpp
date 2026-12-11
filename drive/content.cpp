@@ -574,6 +574,26 @@ ContentOp LocalTreeContent::create_file(std::string_view uri, bool exclusive)
     return ensure_stage_locked(uri, commit);
 }
 
+ContentOp LocalTreeContent::create_directory(std::string_view uri)
+{
+    std::lock_guard lock(write_mu_);
+    if (!write_layout_)
+        return fail_op(DriveStatus::NotSupported, "writes disabled");
+    std::filesystem::path path;
+    DriveStatus status = DriveStatus::NotFound;
+    if (!resolve(uri, path, status))
+        return fail_op(status);
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) && !ec)
+        return fail_op(DriveStatus::Conflict, "exists");
+    const auto parent = path.parent_path();
+    if (!parent.empty() && !std::filesystem::is_directory(parent, ec))
+        return fail_op(DriveStatus::NotFound, "parent");
+    if (!std::filesystem::create_directory(path, ec) || ec)
+        return fail_op(DriveStatus::NotSupported, ec ? ec.message() : "mkdir");
+    return ok_op();
+}
+
 ContentOp LocalTreeContent::write(std::string_view uri, std::uint64_t offset, const void* data,
                                  std::size_t n, const ContentCommit& commit)
 {
@@ -1021,6 +1041,18 @@ ContentOp RuntimeDriveContent::create_file(std::string_view uri, bool exclusive)
     return ensure_stage_locked(uri, commit);
 }
 
+ContentOp RuntimeDriveContent::create_directory(std::string_view uri)
+{
+    if (!runtime_)
+        return fail_op(DriveStatus::NotSupported);
+    PeerGate gate(uri);
+    const auto made = runtime_->mkdir(uri);
+    if (made.error)
+        return fail_op(status_from_vfs(made.error), made.error.message);
+    invalidate_streams(peer_of_uri(std::string(uri)));
+    return ok_op();
+}
+
 ContentOp RuntimeDriveContent::write(std::string_view uri, std::uint64_t offset, const void* data,
                                      std::size_t n, const ContentCommit& commit)
 {
@@ -1276,6 +1308,13 @@ ContentStat RuntimeDriveContent::stat(std::string_view uri)
         out.status = status_from_vfs(st.error);
         return out;
     }
+    if (st.node.type.empty() && st.node.name.empty()
+        && (st.node.metadata_valid & pm::vfs::META_TYPE) == 0) {
+        out.ok = true;
+        out.exists = false;
+        out.status = DriveStatus::Ok;
+        return out;
+    }
     out.ok = true;
     out.exists = true;
     out.is_dir = node_is_dir(st.node);
@@ -1456,6 +1495,15 @@ ContentOp OverlayContent::create_file(std::string_view uri, bool exclusive)
         return local_->create_file(uri, exclusive);
     if (fallback_)
         return fallback_->create_file(uri, exclusive);
+    return {};
+}
+
+ContentOp OverlayContent::create_directory(std::string_view uri)
+{
+    if (local_ && local_->matches_bind(uri))
+        return local_->create_directory(uri);
+    if (fallback_)
+        return fallback_->create_directory(uri);
     return {};
 }
 

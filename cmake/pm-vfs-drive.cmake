@@ -84,6 +84,18 @@ function(pm_add_vfs_drive)
     set(_pm_winfsp_dir "C:/Program Files/WinFsp")
   endif()
 
+  if(FEATURE_FUSE_DRIVE_CMS)
+    list(APPEND _pm_drive_sources
+      "${CMAKE_SOURCE_DIR}/src/vfs/drive/cms_drive.cpp"
+      "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/host_services.cpp"
+      "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/pm_cms_string_util.cpp"
+      "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/pm_cms_http.cpp"
+      "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/pm_cms_list.cpp"
+      "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/pm_cms_upload.cpp"
+      "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/pm_cms_download.cpp"
+      "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/pm_vfs_listing.cpp")
+  endif()
+
   add_executable(${_pm_drive_exe} ${_pm_drive_sources})
   target_compile_features(${_pm_drive_exe} PRIVATE cxx_std_20)
   target_include_directories(${_pm_drive_exe} PRIVATE
@@ -101,6 +113,14 @@ function(pm_add_vfs_drive)
     Crypt32
     Bcrypt
     Ncrypt)
+  if(FEATURE_FUSE_DRIVE_CMS)
+    target_compile_definitions(${_pm_drive_exe} PRIVATE FEATURE_FUSE_DRIVE_CMS=1)
+    target_include_directories(${_pm_drive_exe} PRIVATE
+      "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src"
+      "${CMAKE_SOURCE_DIR}/packages/commons.cpp/include")
+  else()
+    target_compile_definitions(${_pm_drive_exe} PRIVATE FEATURE_FUSE_DRIVE_CMS=0)
+  endif()
   target_compile_definitions(${_pm_drive_exe} PRIVATE
     FEATURE_FUSE_DRIVE=1
     PM_VFS_PHONE_NO_DESKTOP_DEFAULTS=1

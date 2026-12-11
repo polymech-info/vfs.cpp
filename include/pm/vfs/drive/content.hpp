@@ -101,6 +101,10 @@ public:
     {
         return {};
     }
+    [[nodiscard]] virtual ContentOp create_directory(std::string_view /*uri*/)
+    {
+        return {};
+    }
     [[nodiscard]] virtual ContentOp write(std::string_view /*uri*/, std::uint64_t /*offset*/,
                                           const void* /*data*/, std::size_t /*n*/,
                                           const ContentCommit& /*commit*/ = {})
@@ -143,6 +147,7 @@ public:
                                    const ContentReadHints& hints = {}) override;
     [[nodiscard]] ContentDisk disk(std::string_view uri) override;
     [[nodiscard]] ContentOp create_file(std::string_view uri, bool exclusive) override;
+    [[nodiscard]] ContentOp create_directory(std::string_view uri) override;
     [[nodiscard]] ContentOp write(std::string_view uri, std::uint64_t offset, const void* data,
                                   std::size_t n, const ContentCommit& commit = {}) override;
     [[nodiscard]] ContentOp set_size(std::string_view uri, std::uint64_t size,
@@ -194,6 +199,7 @@ public:
 
     void invalidate_streams(std::string_view peer_or_empty = {}) override;
     [[nodiscard]] ContentOp create_file(std::string_view uri, bool exclusive) override;
+    [[nodiscard]] ContentOp create_directory(std::string_view uri) override;
     [[nodiscard]] ContentOp write(std::string_view uri, std::uint64_t offset, const void* data,
                                   std::size_t n, const ContentCommit& commit = {}) override;
     [[nodiscard]] ContentOp set_size(std::string_view uri, std::uint64_t size,
@@ -232,6 +238,7 @@ public:
     [[nodiscard]] ContentDisk disk(std::string_view uri) override;
     void invalidate_streams(std::string_view peer_or_empty = {}) override;
     [[nodiscard]] ContentOp create_file(std::string_view uri, bool exclusive) override;
+    [[nodiscard]] ContentOp create_directory(std::string_view uri) override;
     [[nodiscard]] ContentOp write(std::string_view uri, std::uint64_t offset, const void* data,
                                   std::size_t n, const ContentCommit& commit = {}) override;
     [[nodiscard]] ContentOp set_size(std::string_view uri, std::uint64_t size,

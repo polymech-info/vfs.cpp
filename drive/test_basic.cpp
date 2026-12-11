@@ -133,6 +133,49 @@ BasicTestReport run_basic_tests()
                 has_cloud = true;
         }
         expect(checks, "root_names", has_devices && has_computers && has_cloud);
+        const auto cloud = session.names().list("Cloud");
+        bool cloud_home = false;
+        for (const auto& e : cloud) {
+            if (e.name == "home")
+                cloud_home = true;
+        }
+        expect(checks, "cloud_lists_home", cloud_home, "count=" + std::to_string(cloud.size()));
+    }
+
+    {
+        Session rooted;
+        auto home = cms_mount("home");
+        home.path.clear();
+        rooted.registry().upsert(home);
+        const auto root = rooted.names().resolve("");
+        expect(checks, "home_root_is_mount",
+               root.ok && root.kind == NodeKind::MountRoot && root.uri == "vfs://home", root.uri);
+        const auto note = rooted.names().resolve("inbox/note.txt");
+        expect(checks, "home_root_file",
+               note.ok && note.kind == NodeKind::MountedContent
+                   && note.uri == "vfs://home/inbox/note.txt" && note.rel == "inbox/note.txt",
+               note.uri);
+        expect(checks, "home_root_namespace_silent", rooted.names().list("").empty());
+
+        DirEntry archive;
+        archive.name = "Archive";
+        archive.is_dir = true;
+        rooted.remember_list("", {archive});
+        const auto spelled = rooted.spelled_path("ARCHIVE");
+        expect(checks, "spell_destination_directory", spelled == "Archive", spelled);
+
+        CatalogOptions opts;
+        opts.include_phones = false;
+        opts.include_computers = false;
+        opts.mount_name = "home";
+        Session fresh;
+        const auto seeded = load_catalog_from_profile(
+            fresh.registry(), fs::temp_directory_path() / "tanit-drive-no-profile", opts);
+        const auto mounts = fresh.registry().list();
+        expect(checks, "catalog_home_letter_root",
+               seeded.cms_mounts == 1 && mounts.size() == 1 && mounts[0].path.empty()
+                   && mounts[0].uri_prefix == "vfs://home",
+               mounts.empty() ? "none" : mounts[0].path);
     }
 
     {
@@ -164,6 +207,12 @@ BasicTestReport run_basic_tests()
         expect(checks, "mount_selector_peer_mount",
                sel.ok && sel.peer == "phone-a1b2c3d4e5f60718" && sel.mount == "downloads",
                sel.err);
+        const auto home_sel = parse_mount_selector("vfs://home/inbox/note.txt");
+        expect(checks, "mount_selector_cms_home",
+               home_sel.ok && home_sel.cms && home_sel.mount == "home" && home_sel.rel == "inbox/note.txt",
+               home_sel.err);
+        const auto bare = parse_mount_selector("home");
+        expect(checks, "mount_selector_cms_bare", bare.ok && bare.cms && bare.mount == "home");
     }
 
     {
@@ -399,8 +448,14 @@ BasicTestReport run_basic_tests()
         }
         const auto loaded = load_catalog_from_profile(catalog.registry(), tmp);
         expect(checks, "catalog_ok", loaded.ok, loaded.detail);
-        expect(checks, "catalog_cms", loaded.cms_mounts == 3,
+        expect(checks, "catalog_cms", loaded.cms_mounts == 1,
                std::to_string(loaded.cms_mounts));
+        const auto home = catalog.registry().find("cloud:home");
+        expect(checks, "catalog_home_writable",
+               home && home->access.create && home->access.overwrite && home->access.remove
+                   && home->access.rename);
+        expect(checks, "catalog_ignores_vfs_config_names",
+               !catalog.registry().find("cloud:models") && !catalog.registry().find("cloud:software"));
         expect(checks, "catalog_phone_skips_audio",
                loaded.phone_mounts == 1
                    && catalog.registry().find("phone-deadbeefdeadbeef:dcim").has_value());
@@ -410,6 +465,63 @@ BasicTestReport run_basic_tests()
         expect(checks, "catalog_root_list",
                catalog.list("").status == DriveStatus::Ok
                    && catalog.list("").entries().size() == 3);
+        const auto bad = tmp / "lan" / "phone-mounts-cache.json";
+        {
+            std::ofstream(bad, std::ios::trunc) << "{not-json";
+        }
+        MountRegistry rejected;
+        const auto failed = load_catalog_from_profile(rejected, tmp);
+        expect(checks, "catalog_malformed_is_failure", !failed.ok && rejected.list().empty(),
+               failed.detail);
+    }
+
+    {
+        const auto tmp = fs::temp_directory_path() / "tanit-drive-cms-offers";
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp / "vfs" / "drive", ec);
+        std::ofstream(tmp / "vfs" / "drive" / "cms-mounts.json") << R"([
+  {"name":"root"},
+  {"name":"images"},
+  {"name":"models"},
+  {"name":"software"},
+  {"name":"machines"},
+  {"name":"home"},
+  {"name":"library","shared":true},
+  {"name":"catalog","access":"read"}
+])";
+        std::ifstream offer_in(tmp / "vfs" / "drive" / "cms-mounts.json");
+        const auto offers = cms_offers_from_mounts(nlohmann::json::parse(offer_in, nullptr, false));
+        bool home_w = false, library = false, models = false;
+        for (const auto& offer : offers) {
+            if (offer.name == "home" && offer.writable)
+                home_w = true;
+            if (offer.name == "library" && !offer.writable)
+                library = true;
+            if (offer.name == "models" || offer.name == "software" || offer.name == "machines"
+                || offer.name == "root" || offer.name == "images")
+                models = true;
+        }
+        expect(checks, "cms_offers_home_and_shared",
+               home_w && library && !models && offers.size() == 3,
+               "count=" + std::to_string(offers.size()));
+        Session shared;
+        const auto loaded = load_catalog_from_profile(shared.registry(), tmp);
+        const auto lib = shared.registry().find("cloud:library");
+        const auto cat = shared.registry().find("cloud:catalog");
+        expect(checks, "cms_shared_readonly",
+               loaded.cms_mounts == 3 && lib && !lib->access.create && !lib->access.remove
+                   && cat && !cat->access.overwrite,
+               loaded.detail);
+        Session only_home;
+        CatalogOptions only;
+        only.mount_name = "home";
+        only.include_phones = false;
+        only.include_computers = false;
+        const auto filtered = load_catalog_from_profile(only_home.registry(), tmp, only);
+        expect(checks, "cms_filter_home",
+               filtered.cms_mounts == 1 && only_home.registry().find("cloud:home").has_value()
+                   && !only_home.registry().find("cloud:library"));
     }
 
     // RuntimeDriveContent + OverlayContent (fake vfs backend, no network).
@@ -563,6 +675,12 @@ BasicTestReport run_basic_tests()
         const auto created =
             content->create_file("vfs://home/inbox/new.txt", true);
         expect(checks, "local_create", created.status == DriveStatus::Ok, created.detail);
+        const auto folder = content->create_directory("vfs://home/inbox/nested");
+        expect(checks, "local_mkdir", folder.status == DriveStatus::Ok, folder.detail);
+        expect(checks, "local_mkdir_on_disk",
+               fs::is_directory(tree / "cms" / "inbox" / "nested", ec));
+        const auto again = content->create_directory("vfs://home/inbox/nested");
+        expect(checks, "local_mkdir_exists", again.status == DriveStatus::Conflict, again.detail);
         const char body[] = "staged-hello";
         const auto wrote =
             content->write("vfs://home/inbox/new.txt", 0, body, sizeof(body) - 1);
@@ -622,6 +740,23 @@ BasicTestReport run_basic_tests()
                live.flush("Cloud/home/inbox/nope.txt").status == DriveStatus::Ok);
         expect(checks, "session_remove_ok",
                live.remove_path("Cloud/home/inbox/nope.txt").status == DriveStatus::Ok);
+
+        const auto src = live.read("Cloud/home/inbox/note.txt", 0, 64);
+        expect(checks, "cms_copy_read", src.status == DriveStatus::Ok && !src.bytes.empty());
+        expect(checks, "cms_copy_create",
+               live.create_file("Cloud/home/inbox/note-copy.txt", true).status == DriveStatus::Ok);
+        expect(checks, "cms_copy_write",
+               live.write_path("Cloud/home/inbox/note-copy.txt", 0, src.bytes.data(), src.bytes.size())
+                       .status
+                   == DriveStatus::Ok);
+        expect(checks, "cms_copy_flush",
+               live.flush("Cloud/home/inbox/note-copy.txt").status == DriveStatus::Ok);
+        expect(checks, "cms_copy_on_disk",
+               fs::exists(tree / "cms" / "inbox" / "note-copy.txt", ec));
+        expect(checks, "cms_copy_delete",
+               live.remove_path("Cloud/home/inbox/note-copy.txt").status == DriveStatus::Ok);
+        expect(checks, "cms_copy_deleted",
+               !fs::exists(tree / "cms" / "inbox" / "note-copy.txt", ec));
 
         Session ro;
         ro.registry().upsert(cms_mount("home"));
