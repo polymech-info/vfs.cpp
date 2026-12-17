@@ -2470,8 +2470,7 @@ Attempt deliver_local_to_vfs(
         out.err = "Cancelled";
         return out;
     }
-    const auto upload = pm::cms::upload_vfs_file(
-        base, bearer, local, dest.mount, dest.path);
+    const auto upload = detail::cms_upload(base, bearer, local, dest);
     out.ok = upload.ok;
     out.err = upload.err;
     if (!upload.ok)
