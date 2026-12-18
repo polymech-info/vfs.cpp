@@ -144,6 +144,11 @@ bool node_is_dir(const Node& n)
     return n.type == "dir" || n.type == "directory" || n.type == "mount";
 }
 
+bool node_absent(const Node& n)
+{
+    return n.type.empty() && n.name.empty() && (n.metadata_valid & pm::vfs::META_TYPE) == 0;
+}
+
 bool path_has_dot_dot_segment(std::string_view norm)
 {
     std::size_t i = 0;
@@ -480,6 +485,8 @@ void LocalTreeContent::enable_writes(const std::filesystem::path& config_dir)
     }
 }
 
+void drop_stage_files(const DriveWriteLayout& layout, const WriteStage& stage);
+
 ContentOp LocalTreeContent::ok_op() const
 {
     ContentOp op;
@@ -495,7 +502,8 @@ ContentOp LocalTreeContent::fail_op(DriveStatus status, std::string detail) cons
     return op;
 }
 
-ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, const ContentCommit& commit)
+ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, const ContentCommit& commit,
+                                                   std::optional<std::uint64_t> final_size)
 {
     if (!write_layout_)
         return fail_op(DriveStatus::NotSupported, "writes disabled");
@@ -568,18 +576,54 @@ ContentOp LocalTreeContent::ensure_stage_locked(std::string_view uri, const Cont
     }
 
     std::string err;
-    auto stage = WriteStage::create(*write_layout_, std::move(seed), err);
+    auto stage = WriteStage::create(*write_layout_, std::move(seed), err, !exists);
     if (!stage)
         return fail_op(DriveStatus::NotSupported, err);
 
     if (exists) {
-        std::filesystem::copy_file(path, stage->record().stage_path,
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-        if (ec)
-            return fail_op(DriveStatus::NotSupported, ec.message());
-        if (stage->record().opened.size_known) {
-            if (!stage->set_size(*stage->record().opened.size, err))
-                return fail_op(DriveStatus::NotSupported, err);
+        std::optional<std::uint64_t> keep;
+        if (stage->record().opened.size_known)
+            keep = *stage->record().opened.size;
+        if (final_size && (!keep || *final_size < *keep))
+            keep = *final_size;
+        if (!keep) {
+            std::filesystem::copy_file(path, stage->record().stage_path,
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                drop_stage_files(*write_layout_, *stage);
+                return fail_op(DriveStatus::NotSupported, ec.message());
+            }
+            const auto copied = std::filesystem::file_size(stage->record().stage_path, ec);
+            if (ec || !stage->note_seeded(copied, err)) {
+                drop_stage_files(*write_layout_, *stage);
+                return fail_op(DriveStatus::NotSupported, err.empty() ? "stage size" : err);
+            }
+        } else if (*keep > 0) {
+            std::ifstream in(path, std::ios::binary);
+            std::ofstream out(stage->record().stage_path, std::ios::binary | std::ios::trunc);
+            std::vector<char> buf(64 * 1024);
+            auto left = *keep;
+            while (left > 0 && in && out) {
+                const auto chunk =
+                    static_cast<std::size_t>((std::min)(static_cast<std::uint64_t>(buf.size()), left));
+                in.read(buf.data(), static_cast<std::streamsize>(chunk));
+                const auto n = static_cast<std::uint64_t>(in.gcount());
+                if (n == 0)
+                    break;
+                out.write(buf.data(), static_cast<std::streamsize>(n));
+                left -= n;
+            }
+            if (left != 0 || !out) {
+                drop_stage_files(*write_layout_, *stage);
+                return fail_op(DriveStatus::NotSupported, "stage copy");
+            }
+            if (!stage->note_seeded(*keep, err)) {
+                drop_stage_files(*write_layout_, *stage);
+                return fail_op(DriveStatus::NotSupported, err.empty() ? "stage size" : err);
+            }
+        } else if (!stage->note_seeded(0, err)) {
+            drop_stage_files(*write_layout_, *stage);
+            return fail_op(DriveStatus::NotSupported, err.empty() ? "stage size" : err);
         }
     }
 
@@ -638,10 +682,13 @@ ContentOp LocalTreeContent::set_size(std::string_view uri, std::uint64_t size,
                                      const ContentCommit& commit)
 {
     std::lock_guard lock(write_mu_);
-    auto op = ensure_stage_locked(uri, commit);
+    const auto key = std::string(uri);
+    const bool have = stages_.find(key) != stages_.end();
+    auto op = ensure_stage_locked(
+        uri, commit, have ? std::nullopt : std::optional<std::uint64_t>(size));
     if (op.status != DriveStatus::Ok)
         return op;
-    auto it = stages_.find(std::string(uri));
+    auto it = stages_.find(key);
     if (it == stages_.end())
         return fail_op(DriveStatus::NotFound);
     std::string err;
@@ -895,6 +942,12 @@ struct RuntimeDriveContent::StreamCache {
             erase_locked(uri);
     }
 
+    void drop_uri(const std::string& uri)
+    {
+        std::lock_guard lock(mu);
+        erase_locked(uri);
+    }
+
     void drop_peer(std::string_view peer)
     {
         std::lock_guard lock(mu);
@@ -932,8 +985,53 @@ void RuntimeDriveContent::enable_writes(const std::filesystem::path& config_dir)
         const auto key = stage.record().uri;
         if (key.empty() || stages_.count(key))
             continue;
-        stages_.emplace(key, std::move(stage));
+        auto slot = std::make_shared<StageSlot>();
+        slot->has_stage.store(true);
+        slot->stage = std::move(stage);
+        stages_.emplace(key, std::move(slot));
     }
+}
+
+std::shared_ptr<RuntimeDriveContent::StageSlot> RuntimeDriveContent::claim_slot(const std::string& key)
+{
+    std::lock_guard lock(write_mu_);
+    auto& slot = stages_[key];
+    if (!slot)
+        slot = std::make_shared<StageSlot>();
+    return slot;
+}
+
+std::shared_ptr<RuntimeDriveContent::StageSlot> RuntimeDriveContent::find_slot(const std::string& key) const
+{
+    std::lock_guard lock(write_mu_);
+    const auto it = stages_.find(key);
+    return it == stages_.end() ? nullptr : it->second;
+}
+
+void RuntimeDriveContent::release_if_idle(const std::string& key, const std::shared_ptr<StageSlot>& slot)
+{
+    if (!slot || slot->has_stage.load())
+        return;
+    std::lock_guard lock(write_mu_);
+    const auto it = stages_.find(key);
+    if (it == stages_.end() || it->second != slot || slot->has_stage.load())
+        return;
+    if (slot.use_count() != 2)
+        return;
+    stages_.erase(it);
+}
+
+std::uint64_t RuntimeDriveContent::stream_generation(const std::string& key) const
+{
+    std::lock_guard lock(stream_gen_mu_);
+    const auto it = stream_gen_.find(key);
+    return it == stream_gen_.end() ? 0 : it->second;
+}
+
+void RuntimeDriveContent::bump_stream(const std::string& key)
+{
+    std::lock_guard lock(stream_gen_mu_);
+    ++stream_gen_[key];
 }
 
 ContentOp RuntimeDriveContent::ok_op() const
@@ -952,13 +1050,19 @@ ContentOp RuntimeDriveContent::fail_op(DriveStatus status, std::string detail) c
 }
 
 bool RuntimeDriveContent::seed_stage_from_remote(WriteStage& stage, std::string_view uri,
-                                                 std::string& err)
+                                                 std::uint64_t expect, std::string& err)
 {
+    if (expect > 64ull * 1024ull * 1024ull) {
+        err = "seed exceeds 64 MiB P1 cap";
+        return false;
+    }
+    if (expect == 0)
+        return true;
     if (!runtime_) {
         err = "no runtime";
         return false;
     }
-    // Caller already holds write_mu_; do not nest PeerGate via read().
+    // Caller holds the file slot, not write_mu_. Do not nest PeerGate via read().
     PeerGate lock(uri);
     auto opened = runtime_->open_read(uri);
     if (opened.error) {
@@ -969,51 +1073,73 @@ bool RuntimeDriveContent::seed_stage_from_remote(WriteStage& stage, std::string_
         err = "no read stream";
         return false;
     }
+    std::fstream out(stage.record().stage_path, std::ios::binary | std::ios::in | std::ios::out);
+    if (!out) {
+        err = "open stage failed";
+        return false;
+    }
     std::uint64_t offset = 0;
     std::vector<std::uint8_t> buf(1024u * 1024u);
-    for (;;) {
-        if (offset > 64ull * 1024ull * 1024ull) {
-            err = "seed exceeds 64 MiB P1 cap";
-            return false;
-        }
+    while (offset < expect) {
         if (offset > 0 && !opened.file->seek(offset)) {
             err = "seek failed";
             return false;
         }
         pm::vfs::Error read_err;
-        const auto n = opened.file->read(buf.data(), buf.size(), read_err);
+        const auto want = static_cast<std::size_t>(
+            (std::min<std::uint64_t>)(buf.size(), expect - offset));
+        const auto n = opened.file->read(buf.data(), want, read_err);
         if (read_err) {
             err = read_err.message;
             return false;
         }
-        if (n == 0)
-            break;
-        if (!stage.write_at(offset, buf.data(), n, err))
+        if (n == 0 || n > want) {
+            err = n == 0 ? "short read" : "read past end";
             return false;
+        }
+        out.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(n));
+        if (!out) {
+            err = "write failed";
+            return false;
+        }
         offset += n;
-        if (n < buf.size())
-            break;
+    }
+    out.flush();
+    if (!out) {
+        err = "write failed";
+        return false;
     }
     return true;
 }
 
-ContentOp RuntimeDriveContent::ensure_stage_locked(std::string_view uri, const ContentCommit& commit)
+void drop_stage_files(const DriveWriteLayout& layout, const WriteStage& stage)
+{
+    std::error_code ec;
+    std::filesystem::remove(stage.record().stage_path, ec);
+    std::filesystem::remove(layout.journal_pending / (stage.record().operation_id + ".json"), ec);
+}
+
+ContentOp RuntimeDriveContent::ensure_stage_locked(RuntimeDriveContent::StageSlot& slot, std::string_view uri,
+                                                    const ContentCommit& commit,
+                                                    std::optional<std::uint64_t> final_size)
 {
     if (!write_layout_)
         return fail_op(DriveStatus::NotSupported, "writes disabled");
     if (!runtime_)
         return fail_op(DriveStatus::NotSupported, "no runtime");
     const auto key = std::string(uri);
-    if (auto it = stages_.find(key); it != stages_.end()) {
-        if (it->second.state() == WriteState::CommitUnknown)
+    if (slot.stage) {
+        if (slot.stage->state() == WriteState::CommitUnknown
+            || slot.stage->state() == WriteState::Uploading)
             return fail_op(DriveStatus::Conflict, "commit unknown");
-        if (commit.session_id && it->second.record().session_id
-            && it->second.record().session_id != commit.session_id)
+        if (commit.session_id && slot.stage->record().session_id
+            && slot.stage->record().session_id != commit.session_id)
             return fail_op(DriveStatus::Conflict, "write session");
-        if (commit.session_id && !it->second.record().session_id) {
+        if (commit.session_id && !slot.stage->record().session_id) {
             std::string err;
-            if (!it->second.adopt(commit.session_id, commit.authorization_epoch, commit.expected,
-                                  commit.create_only, err))
+            if (!slot.stage->adopt(commit.session_id, commit.authorization_epoch, commit.expected,
+                                   commit.create_only, err))
                 return fail_op(DriveStatus::Conflict, err);
         }
         return ok_op();
@@ -1021,14 +1147,16 @@ ContentOp RuntimeDriveContent::ensure_stage_locked(std::string_view uri, const C
 
     ContentStat remote;
     {
-        // Unlock not held across PeerGate in nested read — call without write_mu_... we hold it.
-        // Stat uses PeerGate; OK while holding write_mu_ (order: write_mu then peer is fine if
-        // readers never take write_mu).
+        // Stat takes a peer slot. The file mutex is held; the map mutex is not.
         PeerGate lock(uri);
         const auto st = runtime_->stat(uri);
         if (st.error && canonical_vfs_errno(st.error.code) != "ENOENT")
             return fail_op(status_from_vfs(st.error), st.error.message);
-        if (!st.error) {
+        if (!st.error && node_absent(st.node)) {
+            remote.ok = true;
+            remote.exists = false;
+            remote.status = DriveStatus::Ok;
+        } else if (!st.error) {
             remote.ok = true;
             remote.exists = true;
             remote.is_dir = node_is_dir(st.node);
@@ -1091,26 +1219,44 @@ ContentOp RuntimeDriveContent::ensure_stage_locked(std::string_view uri, const C
     }
 
     std::string err;
-    auto stage = WriteStage::create(*write_layout_, std::move(seed), err);
+    auto stage = WriteStage::create(*write_layout_, std::move(seed), err, !remote.exists);
     if (!stage)
         return fail_op(DriveStatus::NotSupported, err);
     if (remote.exists) {
-        if (!seed_stage_from_remote(*stage, uri, err)) {
-            std::error_code ec;
-            std::filesystem::remove(stage->record().stage_path, ec);
-            return fail_op(DriveStatus::NotConnected, err);
+        if (!remote.size_known) {
+            drop_stage_files(*write_layout_, *stage);
+            return fail_op(DriveStatus::NotConnected, "seed needs size");
+        }
+        auto expect = remote.size;
+        if (final_size && *final_size < expect)
+            expect = *final_size;
+        constexpr std::uint64_t k_seed_cap = 64ull * 1024ull * 1024ull;
+        if (expect > k_seed_cap) {
+            drop_stage_files(*write_layout_, *stage);
+            return fail_op(DriveStatus::TooLarge, "seed exceeds 64 MiB P1 cap");
+        }
+        if (!seed_stage_from_remote(*stage, uri, expect, err)) {
+            drop_stage_files(*write_layout_, *stage);
+            const bool local = err == "open stage failed" || err == "write failed";
+            return fail_op(local ? DriveStatus::NotSupported : DriveStatus::NotConnected, err);
+        }
+        if (!stage->note_seeded(expect, err)) {
+            drop_stage_files(*write_layout_, *stage);
+            return fail_op(DriveStatus::NotSupported, err);
         }
     }
-    stages_.emplace(key, std::move(*stage));
+    slot.has_stage.store(true);
+    slot.stage = std::move(*stage);
     return ok_op();
 }
 
 ContentOp RuntimeDriveContent::create_file(std::string_view uri, bool exclusive)
 {
-    std::lock_guard lock(write_mu_);
+    auto slot = claim_slot(std::string(uri));
+    std::lock_guard file(slot->mu);
     ContentCommit commit;
     commit.create_only = exclusive;
-    return ensure_stage_locked(uri, commit);
+    return ensure_stage_locked(*slot, uri, commit);
 }
 
 ContentOp RuntimeDriveContent::create_directory(std::string_view uri)
@@ -1121,25 +1267,27 @@ ContentOp RuntimeDriveContent::create_directory(std::string_view uri)
     const auto made = runtime_->mkdir(uri);
     if (made.error)
         return fail_op(status_from_vfs(made.error), made.error.message);
-    invalidate_streams(peer_of_uri(std::string(uri)));
+    if (streams_)
+        streams_->drop_uri(std::string(uri));
+    bump_stream(std::string(uri));
     return ok_op();
 }
 
 ContentOp RuntimeDriveContent::write(std::string_view uri, std::uint64_t offset, const void* data,
                                      std::size_t n, const ContentCommit& commit)
 {
-    std::lock_guard lock(write_mu_);
-    auto op = ensure_stage_locked(uri, commit);
+    auto slot = claim_slot(std::string(uri));
+    std::lock_guard file(slot->mu);
+    auto op = ensure_stage_locked(*slot, uri, commit);
     if (op.status != DriveStatus::Ok)
         return op;
-    auto it = stages_.find(std::string(uri));
-    if (it == stages_.end())
+    if (!slot->stage)
         return fail_op(DriveStatus::NotFound);
     // UINT64_MAX = append at current stage EOF (WriteToEndOfFile).
     if (offset == std::numeric_limits<std::uint64_t>::max())
-        offset = it->second.record().size;
+        offset = slot->stage->record().size;
     std::string err;
-    if (!it->second.write_at(offset, data, n, err))
+    if (!slot->stage->write_at(offset, data, n, err))
         return fail_op(DriveStatus::NotSupported, err);
     return ok_op();
 }
@@ -1147,79 +1295,103 @@ ContentOp RuntimeDriveContent::write(std::string_view uri, std::uint64_t offset,
 ContentOp RuntimeDriveContent::set_size(std::string_view uri, std::uint64_t size,
                                         const ContentCommit& commit)
 {
-    std::lock_guard lock(write_mu_);
-    auto op = ensure_stage_locked(uri, commit);
+    auto slot = claim_slot(std::string(uri));
+    std::lock_guard file(slot->mu);
+    const bool have = slot->stage.has_value();
+    auto op = ensure_stage_locked(*slot, uri, commit,
+                                  have ? std::nullopt : std::optional<std::uint64_t>(size));
     if (op.status != DriveStatus::Ok)
         return op;
-    auto it = stages_.find(std::string(uri));
-    if (it == stages_.end())
+    if (!slot->stage)
         return fail_op(DriveStatus::NotFound);
     std::string err;
-    if (!it->second.set_size(size, err))
+    if (!slot->stage->set_size(size, err))
         return fail_op(DriveStatus::NotSupported, err);
     return ok_op();
 }
 
 ContentOp RuntimeDriveContent::flush(std::string_view uri, const ContentCommit& commit)
 {
-    std::lock_guard lock(write_mu_);
-    return flush_locked(uri, commit);
+    const auto key = std::string(uri);
+    auto slot = find_slot(key);
+    if (!slot)
+        return flush_without_stage(commit);
+    ContentOp result;
+    {
+        std::lock_guard file(slot->mu);
+        result = flush_locked(*slot, uri, commit);
+    }
+    if (result.status == DriveStatus::Ok)
+        release_if_idle(key, slot);
+    return result;
 }
 
-ContentOp RuntimeDriveContent::flush_locked(std::string_view uri, const ContentCommit& commit)
+ContentOp RuntimeDriveContent::flush_locked(RuntimeDriveContent::StageSlot& slot, std::string_view uri,
+                                            const ContentCommit& commit)
 {
     if (!write_layout_ || !runtime_)
         return fail_op(DriveStatus::NotSupported, "writes disabled");
-    auto it = stages_.find(std::string(uri));
-    if (it == stages_.end())
+    if (!slot.stage)
         return flush_without_stage(commit);
-    if (it->second.state() == WriteState::CommitUnknown)
+    if (slot.stage->state() == WriteState::CommitUnknown
+        || slot.stage->state() == WriteState::Uploading)
         return fail_op(DriveStatus::Conflict, "commit unknown");
 
     std::string err;
+    {
+        std::error_code sec;
+        const auto on_disk = std::filesystem::file_size(slot.stage->record().stage_path, sec);
+        if (sec || on_disk < slot.stage->record().size) {
+            (void)slot.stage->mark(WriteState::Failed, err);
+            return fail_op(DriveStatus::NotSupported, "stage is shorter than its journal");
+        }
+    }
     if (commit.session_id || commit.expected.size_known || commit.expected.mtime_known
         || commit.create_only) {
-        if (!it->second.adopt(commit.session_id, commit.authorization_epoch, commit.expected,
-                              commit.create_only, err))
+        if (!slot.stage->adopt(commit.session_id, commit.authorization_epoch, commit.expected,
+                               commit.create_only, err))
             return fail_op(DriveStatus::Conflict, err);
     }
-    if (!it->second.mark(WriteState::Staged, err))
+    if (!slot.stage->mark(WriteState::Staged, err))
         return fail_op(DriveStatus::NotSupported, err);
-    if (!it->second.mark(WriteState::Uploading, err))
+    if (!slot.stage->mark(WriteState::Uploading, err))
         return fail_op(DriveStatus::NotSupported, err);
 
     pm::vfs::WriteOptions opts;
-    opts.stage_path = it->second.record().stage_path.string();
-    opts.operation_id = it->second.record().operation_id;
-    opts.exclusive = it->second.record().create_only;
+    opts.stage_path = slot.stage->record().stage_path.string();
+    opts.operation_id = slot.stage->record().operation_id;
+    opts.exclusive = slot.stage->record().create_only;
     opts.overwrite = !opts.exclusive;
     if (!opts.exclusive) {
-        if (!(it->second.record().opened.size_known && it->second.record().opened.mtime_known)) {
-            (void)it->second.mark(WriteState::Failed, err);
+        if (!(slot.stage->record().opened.size_known && slot.stage->record().opened.mtime_known)) {
+            (void)slot.stage->mark(WriteState::Failed, err);
             return fail_op(DriveStatus::AccessDenied, "missing opened version");
         }
-        opts.if_size = *it->second.record().opened.size;
-        opts.if_mtime_ms = *it->second.record().opened.mtime_ms;
+        opts.if_size = *slot.stage->record().opened.size;
+        opts.if_mtime_ms = *slot.stage->record().opened.mtime_ms;
     }
 
     PeerGate gate(uri);
-    const auto staged_size = it->second.record().size;
+    const auto staged_size = slot.stage->record().size;
     const auto written = runtime_->open_write(uri, opts, {});
     if (written.error) {
         const auto st = status_from_vfs(written.error);
         if (st == DriveStatus::Conflict)
-            (void)it->second.mark(WriteState::Conflict, err);
+            (void)slot.stage->mark(WriteState::Conflict, err);
         else if (st == DriveStatus::NotConnected) {
-            (void)it->second.mark(WriteState::CommitUnknown, err);
+            (void)slot.stage->mark(WriteState::CommitUnknown, err);
             invalidate_streams(peer_of_uri(uri));
         } else
-            (void)it->second.mark(WriteState::Failed, err);
+            (void)slot.stage->mark(WriteState::Failed, err);
         return fail_op(st, written.error.message);
     }
-    if (!it->second.finish_commit(err))
+    if (!slot.stage->finish_commit(err))
         return fail_op(DriveStatus::NotSupported, err);
-    stages_.erase(it);
-    invalidate_streams(peer_of_uri(std::string(uri)));
+    slot.stage.reset();
+    slot.has_stage.store(false);
+    if (streams_)
+        streams_->drop_uri(std::string(uri));
+    bump_stream(std::string(uri));
     ContentOp op = ok_op();
     op.size = staged_size;
     if ((written.node.metadata_valid & pm::vfs::META_MTIME) != 0)
@@ -1231,17 +1403,40 @@ ContentOp RuntimeDriveContent::flush_locked(std::string_view uri, const ContentC
 
 ContentOp RuntimeDriveContent::remove(std::string_view uri)
 {
-    std::lock_guard lock(write_mu_);
     if (!runtime_)
         return fail_op(DriveStatus::NotSupported);
     const auto key = std::string(uri);
-    if (auto it = stages_.find(key); it != stages_.end()) {
-        if (it->second.state() == WriteState::CommitUnknown)
-            return fail_op(DriveStatus::Conflict, "commit unknown");
-        std::error_code ec;
-        std::filesystem::remove(it->second.record().stage_path, ec);
-        stages_.erase(it);
+    auto slot = find_slot(key);
+    bool staged = false;
+    if (slot) {
+        std::lock_guard file(slot->mu);
+        if (slot->stage) {
+            const auto state = slot->stage->state();
+            if (state == WriteState::CommitUnknown || state == WriteState::Uploading
+                || state == WriteState::Conflict || state == WriteState::Failed)
+                return fail_op(DriveStatus::Conflict, "unresolved stage");
+            if (!slot->stage->record().create_only) {
+                PeerGate gate(uri);
+                const auto removed = runtime_->remove(uri, false);
+                if (removed.error && canonical_vfs_errno(removed.error.code) != "ENOENT")
+                    return fail_op(status_from_vfs(removed.error), removed.error.message);
+            }
+            if (write_layout_)
+                drop_stage_files(*write_layout_, *slot->stage);
+            slot->stage.reset();
+            slot->has_stage.store(false);
+            staged = true;
+        }
     }
+    if (staged) {
+        if (streams_)
+            streams_->drop_uri(key);
+        bump_stream(key);
+        release_if_idle(key, slot);
+        return ok_op();
+    }
+    if (slot)
+        release_if_idle(key, slot);
     PeerGate gate(uri);
     const auto removed = runtime_->remove(uri, false);
     if (removed.error) {
@@ -1249,22 +1444,43 @@ ContentOp RuntimeDriveContent::remove(std::string_view uri)
             return ok_op();
         return fail_op(status_from_vfs(removed.error), removed.error.message);
     }
-    invalidate_streams(peer_of_uri(key));
+    if (streams_)
+        streams_->drop_uri(key);
+    bump_stream(key);
     return ok_op();
 }
 
 ContentOp RuntimeDriveContent::rename(std::string_view from, std::string_view to, bool /*replace*/)
 {
     {
-        std::lock_guard lock(write_mu_);
-        const auto dst = stages_.find(std::string(to));
-        if (dst != stages_.end() && dst->second.state() == WriteState::CommitUnknown)
-            return fail_op(DriveStatus::Conflict, "commit unknown");
-        if (stages_.count(std::string(from))) {
-            auto result = flush_locked(from, {});
+        const auto from_key = std::string(from);
+        const auto to_key = std::string(to);
+        auto from_slot = find_slot(from_key);
+        auto to_slot = from_key == to_key ? from_slot : find_slot(to_key);
+        std::unique_lock<std::mutex> first;
+        std::unique_lock<std::mutex> second;
+        if (from_slot && to_slot && from_key > to_key) {
+            first = std::unique_lock<std::mutex>(to_slot->mu);
+            second = std::unique_lock<std::mutex>(from_slot->mu);
+        } else {
+            if (from_slot)
+                first = std::unique_lock<std::mutex>(from_slot->mu);
+            if (to_slot && to_slot != from_slot)
+                second = std::unique_lock<std::mutex>(to_slot->mu);
+        }
+        if (to_slot && to_slot != from_slot && to_slot->has_stage.load())
+            return fail_op(DriveStatus::Conflict, "pending destination");
+        if (from_slot && from_slot->has_stage.load()) {
+            auto result = flush_locked(*from_slot, from, {});
             if (result.status != DriveStatus::Ok)
                 return result;
         }
+        if (first.owns_lock())
+            first.unlock();
+        if (second.owns_lock())
+            second.unlock();
+        if (from_slot)
+            release_if_idle(from_key, from_slot);
     }
     if (!runtime_)
         return fail_op(DriveStatus::NotSupported);
@@ -1277,7 +1493,12 @@ ContentOp RuntimeDriveContent::rename(std::string_view from, std::string_view to
             return fail_op(DriveStatus::NotSameDevice, moved.error.message);
         return fail_op(status_from_vfs(moved.error), moved.error.message);
     }
-    invalidate_streams(peer_of_uri(std::string(from)));
+    if (streams_) {
+        streams_->drop_uri(std::string(from));
+        streams_->drop_uri(std::string(to));
+    }
+    bump_stream(std::string(from));
+    bump_stream(std::string(to));
     return ok_op();
 }
 
@@ -1350,13 +1571,12 @@ ContentDisk RuntimeDriveContent::disk(std::string_view uri)
 ContentStat RuntimeDriveContent::stat(std::string_view uri)
 {
     ContentStat out;
-    {
-        std::lock_guard lock(write_mu_);
-        const auto it = stages_.find(std::string(uri));
-        if (it != stages_.end() && it->second.state() != WriteState::CommitUnknown) {
+    if (const auto slot = find_slot(std::string(uri))) {
+        std::lock_guard file(slot->mu);
+        if (slot->stage && slot->stage->state() != WriteState::CommitUnknown) {
             out.exists = true;
             out.is_dir = false;
-            out.size = it->second.record().size;
+            out.size = slot->stage->record().size;
             out.size_known = true;
             out.ok = true;
             out.status = DriveStatus::Ok;
@@ -1408,11 +1628,10 @@ ContentRead RuntimeDriveContent::read(std::string_view uri, std::uint64_t offset
         out.eof = true;
         return out;
     }
-    {
-        std::lock_guard lock(write_mu_);
-        const auto it = stages_.find(std::string(uri));
-        if (it != stages_.end() && it->second.state() != WriteState::CommitUnknown) {
-            std::ifstream in(it->second.record().stage_path, std::ios::binary);
+    if (const auto slot = find_slot(std::string(uri))) {
+        std::lock_guard file(slot->mu);
+        if (slot->stage && slot->stage->state() != WriteState::CommitUnknown) {
+            std::ifstream in(slot->stage->record().stage_path, std::ios::binary);
             if (!in) {
                 out.status = DriveStatus::NotFound;
                 return out;
@@ -1437,12 +1656,28 @@ ContentRead RuntimeDriveContent::read(std::string_view uri, std::uint64_t offset
     const auto peer_id = peer_of_uri(uri);
     StreamCache::Ticket ticket;
     auto entry = streams_->get(key, peer_id, ticket);
+    if (entry) {
+        const bool hint_mtime = hints.known_mtime_ms
+            && (entry->meta_valid & pm::vfs::META_MTIME) != 0
+            && entry->mtime != *hints.known_mtime_ms;
+        const bool hint_size = hints.known_size && (entry->meta_valid & pm::vfs::META_SIZE) != 0
+            && entry->size != *hints.known_size;
+        if (hint_mtime || hint_size) {
+            streams_->drop(key, entry);
+            entry.reset();
+        }
+    }
+    const auto bound_gen = stream_generation(key);
     if (!entry) {
         PeerGate lock(uri);
         OperationContext ctx;
         ctx.known_size = hints.known_size;
         ctx.known_mtime_ms = hints.known_mtime_ms;
         auto opened = runtime_->open_read(uri, ctx);
+        if (stream_generation(key) != bound_gen) {
+            out.status = DriveStatus::Conflict;
+            return out;
+        }
         if (opened.error || !opened.file) {
             const auto st = status_from_vfs(opened.error);
             if (st == DriveStatus::AccessDenied)
@@ -1469,9 +1704,9 @@ ContentRead RuntimeDriveContent::read(std::string_view uri, std::uint64_t offset
     if (length > 4u * 1024u * 1024u)
         length = 4u * 1024u * 1024u;
 
-    // Concurrent peers/files via PeerGate; same stream still serialized.
-    PeerGate peer(uri);
+    // Take the stream lock before a peer slot so waiters do not fill the peer.
     std::lock_guard io(entry->io);
+    PeerGate peer(uri);
     if (!entry->file) {
         streams_->drop(key, entry);
         out.status = DriveStatus::NotConnected;
@@ -1504,6 +1739,12 @@ ContentRead RuntimeDriveContent::read(std::string_view uri, std::uint64_t offset
     if (!streams_->current(peer_id, ticket)) {
         out.bytes.clear();
         out.status = DriveStatus::NotConnected;
+        return out;
+    }
+    if (stream_generation(key) != bound_gen) {
+        streams_->drop(key, entry);
+        out.bytes.clear();
+        out.status = DriveStatus::Conflict;
         return out;
     }
     if (entry->size > 0 && (offset >= entry->size || n >= entry->size - offset))

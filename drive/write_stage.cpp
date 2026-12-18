@@ -166,8 +166,24 @@ std::string make_op_id()
             && (out.opened.size_known || out.opened.mtime_known) && !out.create_only)
             out.opened.expected_exists = true;
     }
+    if (out.schema_version != JournalRecord::k_schema_version) {
+        err = "journal schema";
+        return false;
+    }
     if (!op_id_ok(out.operation_id)) {
         err = "invalid operation id";
+        return false;
+    }
+    if (out.uri.empty()) {
+        err = "journal uri";
+        return false;
+    }
+    if (out.opened.size_known && !out.opened.size) {
+        err = "journal size flag";
+        return false;
+    }
+    if (out.opened.mtime_known && !out.opened.mtime_ms) {
+        err = "journal mtime flag";
         return false;
     }
     return true;
@@ -277,7 +293,7 @@ bool WriteStage::writable_state(std::string& err) const
 }
 
 std::optional<WriteStage> WriteStage::create(const DriveWriteLayout& layout, JournalRecord seed,
-                                             std::string& err)
+                                             std::string& err, bool publish_journal)
 {
     if (!layout.ensure(err))
         return std::nullopt;
@@ -312,11 +328,21 @@ std::optional<WriteStage> WriteStage::create(const DriveWriteLayout& layout, Jou
     stage.record_ = std::move(seed);
     stage.layout_cache_write_ = layout.cache_write;
     stage.journal_path_ = layout.journal_pending / (stage.record_.operation_id + ".json");
-    if (!stage.persist_journal_now(err)) {
+    if (publish_journal && !stage.persist_journal_now(err)) {
         std::filesystem::remove(stage.record_.stage_path, ec);
         return std::nullopt;
     }
     return stage;
+}
+
+bool WriteStage::note_seeded(std::uint64_t size, std::string& err)
+{
+    record_.size = size;
+    record_.state = WriteState::Dirty;
+    if (persist_journal_now(err))
+        return true;
+    record_.size = 0;
+    return false;
 }
 
 bool WriteStage::write_at(std::uint64_t offset, const void* data, std::size_t n, std::string& err)
@@ -433,8 +459,8 @@ bool WriteStage::mark(WriteState next, std::string& err)
             || next == WriteState::Failed || next == WriteState::CommitUnknown;
         break;
     case WriteState::CommitUnknown:
-        err = "commit unknown: backend acknowledgement required";
-        return false;
+        // Matching length is not a receipt. Replay and retirement stay closed.
+        ok = false;
         break;
     case WriteState::Conflict:
     case WriteState::Failed:
@@ -674,11 +700,20 @@ std::vector<WriteIssue> scan_write_issues(const DriveWriteLayout& layout)
         std::ifstream in(it->path(), std::ios::binary);
         if (!in)
             continue;
-        nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
         JournalRecord record;
-        std::string err;
-        if (!record_from_json(j, record, err))
+        try {
+            const nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+            std::string err;
+            if (!record_from_json(j, record, err))
+                continue;
+            std::error_code sec;
+            const auto bytes = std::filesystem::file_size(
+                layout.cache_write / (record.operation_id + ".stage"), sec);
+            if (!sec && bytes < record.size && record.error.empty())
+                record.error = "stage is shorter than its journal";
+        } catch (const std::exception&) {
             continue;
+        }
         if (record.state != WriteState::Conflict && record.state != WriteState::Failed
             && record.state != WriteState::Blocked && record.state != WriteState::Uploading
             && record.state != WriteState::CommitUnknown && record.state != WriteState::Dirty
@@ -704,11 +739,20 @@ std::optional<WriteStage> WriteStage::reopen(const DriveWriteLayout& layout,
         err = "journal open failed";
         return std::nullopt;
     }
-    nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
-    in.close(); // allow atomic replacement of this journal on Windows
     JournalRecord record;
-    if (!record_from_json(j, record, err))
+    try {
+        const nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+        in.close(); // allow atomic replacement of this journal on Windows
+        if (!record_from_json(j, record, err))
+            return std::nullopt;
+    } catch (const std::exception& ex) {
+        err = ex.what();
         return std::nullopt;
+    }
+    if (journal_path.stem().string() != record.operation_id) {
+        err = "journal name";
+        return std::nullopt;
+    }
 
     // Authoritative stage path is always under cache_write / op_id.stage.
     record.stage_path = layout.cache_write / (record.operation_id + ".stage");
@@ -755,7 +799,12 @@ std::vector<WriteStage> load_recoverable_stages(const DriveWriteLayout& layout)
         if (it->path().extension() != ".json" || !it->is_regular_file(ec))
             continue;
         std::string err;
-        auto stage = WriteStage::reopen(layout, it->path(), err);
+        std::optional<WriteStage> stage;
+        try {
+            stage = WriteStage::reopen(layout, it->path(), err);
+        } catch (const std::exception&) {
+            continue;
+        }
         if (!stage)
             continue;
         const auto state = stage->state();

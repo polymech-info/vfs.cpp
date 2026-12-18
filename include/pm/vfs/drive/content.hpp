@@ -3,6 +3,7 @@
 #include "pm/vfs/drive/types.hpp"
 #include "pm/vfs/drive/write_stage.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -168,7 +169,10 @@ private:
     };
     [[nodiscard]] bool resolve(std::string_view uri, std::filesystem::path& out,
                                DriveStatus& status) const;
-    [[nodiscard]] ContentOp ensure_stage_locked(std::string_view uri, const ContentCommit& commit);
+    /// @p final_size, when set on a new stage, is how many source bytes to keep.
+    /// Zero does not copy the source file.
+    [[nodiscard]] ContentOp ensure_stage_locked(std::string_view uri, const ContentCommit& commit,
+                                                std::optional<std::uint64_t> final_size = std::nullopt);
     [[nodiscard]] ContentOp ok_op() const;
     [[nodiscard]] ContentOp fail_op(DriveStatus status, std::string detail = {}) const;
     std::vector<Binding> binds_;
@@ -215,18 +219,38 @@ public:
 
 private:
     struct StreamCache;
-    [[nodiscard]] ContentOp flush_locked(std::string_view uri, const ContentCommit& commit);
-    [[nodiscard]] ContentOp ensure_stage_locked(std::string_view uri, const ContentCommit& commit);
+    /// One file. Network work holds this mutex and not `write_mu_`.
+    struct StageSlot {
+        std::mutex mu;
+        std::optional<WriteStage> stage;
+        std::atomic<bool> has_stage{false};
+    };
+    [[nodiscard]] std::shared_ptr<StageSlot> claim_slot(const std::string& key);
+    [[nodiscard]] std::shared_ptr<StageSlot> find_slot(const std::string& key) const;
+    void release_if_idle(const std::string& key, const std::shared_ptr<StageSlot>& slot);
+    [[nodiscard]] std::uint64_t stream_generation(const std::string& key) const;
+    void bump_stream(const std::string& key);
+    [[nodiscard]] ContentOp flush_locked(StageSlot& slot, std::string_view uri,
+                                         const ContentCommit& commit);
+    /// @p final_size, when set on a new stage, is how many existing bytes to keep.
+    /// Zero skips the remote read. CommitUnknown is never retired here.
+    /// Caller holds `slot.mu`.
+    [[nodiscard]] ContentOp ensure_stage_locked(StageSlot& slot, std::string_view uri,
+                                                const ContentCommit& commit,
+                                                std::optional<std::uint64_t> final_size = std::nullopt);
     [[nodiscard]] ContentOp ok_op() const;
     [[nodiscard]] ContentOp fail_op(DriveStatus status, std::string detail = {}) const;
+    /// Copy exactly @p expect remote bytes into the stage file. No journal write.
     [[nodiscard]] bool seed_stage_from_remote(WriteStage& stage, std::string_view uri,
-                                              std::string& err);
+                                              std::uint64_t expect, std::string& err);
     std::shared_ptr<Runtime> runtime_;
     /// Sticky OpenedRead streams — own mutex; not covered by PeerGate alone.
     std::unique_ptr<StreamCache> streams_;
     std::optional<DriveWriteLayout> write_layout_;
     mutable std::mutex write_mu_;
-    std::unordered_map<std::string, WriteStage> stages_;
+    std::unordered_map<std::string, std::shared_ptr<StageSlot>> stages_;
+    mutable std::mutex stream_gen_mu_;
+    std::unordered_map<std::string, std::uint64_t> stream_gen_;
 };
 
 /// Fixture binds win; otherwise @p fallback (usually RuntimeDriveContent).

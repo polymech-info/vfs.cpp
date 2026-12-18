@@ -77,8 +77,13 @@ struct DriveWriteLayout {
 /// Sparse local stage for one open write session (fixture / later phone commit).
 class WriteStage {
 public:
+    /// @p publish_journal false keeps the stage file private until `note_seeded`.
+    /// A crash before that leaves no recoverable edit.
     [[nodiscard]] static std::optional<WriteStage> create(const DriveWriteLayout& layout,
-                                                          JournalRecord seed, std::string& err);
+                                                          JournalRecord seed, std::string& err,
+                                                          bool publish_journal = true);
+    /// Record a finished seed and publish its journal. Size is the verified length.
+    [[nodiscard]] bool note_seeded(std::uint64_t size, std::string& err);
     /// Reload a pending journal + stage file after crash / process restart.
     [[nodiscard]] static std::optional<WriteStage> reopen(const DriveWriteLayout& layout,
                                                           const std::filesystem::path& journal_path,

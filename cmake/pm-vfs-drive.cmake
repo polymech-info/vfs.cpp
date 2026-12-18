@@ -87,6 +87,7 @@ function(pm_add_vfs_drive)
   if(FEATURE_FUSE_DRIVE_CMS)
     list(APPEND _pm_drive_sources
       "${CMAKE_SOURCE_DIR}/src/vfs/drive/cms_drive.cpp"
+      "${CMAKE_SOURCE_DIR}/src/service_defaults.cpp"
       "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/host_services.cpp"
       "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/pm_cms_string_util.cpp"
       "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src/cms/pm_cms_http.cpp"
@@ -114,7 +115,15 @@ function(pm_add_vfs_drive)
     Bcrypt
     Ncrypt)
   if(FEATURE_FUSE_DRIVE_CMS)
-    target_compile_definitions(${_pm_drive_exe} PRIVATE FEATURE_FUSE_DRIVE_CMS=1)
+    target_compile_definitions(${_pm_drive_exe} PRIVATE
+      FEATURE_FUSE_DRIVE_CMS=1
+      "FEATURE_SERVICE_ENV_OVERRIDES=$<BOOL:${FEATURE_SERVICE_ENV_OVERRIDES}>")
+    # service_defaults.cpp pulls desktop CMS host hooks unless this TU is lean.
+    # Keep the define on this file only so the rest of tanit-drive is unchanged,
+    # and so pm-media's copy of the same source is unchanged.
+    set_source_files_properties("${CMAKE_SOURCE_DIR}/src/service_defaults.cpp"
+      TARGET_DIRECTORY ${_pm_drive_exe}
+      PROPERTIES COMPILE_DEFINITIONS "PM_LEAN_SECURITY")
     target_include_directories(${_pm_drive_exe} PRIVATE
       "${CMAKE_SOURCE_DIR}/packages/poolypress/packages/client.cpp/src"
       "${CMAKE_SOURCE_DIR}/packages/commons.cpp/include")

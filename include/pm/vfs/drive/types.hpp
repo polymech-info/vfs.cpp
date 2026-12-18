@@ -31,6 +31,8 @@ enum class DriveStatus {
     NotSupported,
     InvalidName,
     Conflict,
+    /// Local limit, not a transport failure. A seed above the cap uses this.
+    TooLarge,
 };
 
 struct MountAccess {
@@ -102,6 +104,8 @@ struct DirEntry {
         return "invalid_name";
     case DriveStatus::Conflict:
         return "conflict";
+    case DriveStatus::TooLarge:
+        return "too_large";
     }
     return "error";
 }

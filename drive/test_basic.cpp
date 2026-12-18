@@ -638,21 +638,37 @@ BasicTestReport run_basic_tests()
             unsigned opens = 0;
             bool interrupt_read = false;
             std::function<void()> during_read;
+            std::function<void()> during_upload;
             unsigned uploads = 0;
             bool lose_ack = false;
             bool crash = false;
+            std::string mirror_path;
+            std::string mirror_bytes;
+            std::uint64_t mirror_size = 0;
+            bool short_read = false;
+            bool deny_remove = false;
+            bool conflict_upload = false;
+            bool empty_missing = false;
+            unsigned removes = 0;
+            unsigned seed_opens = 0;
+            std::string note_body;
+            std::int64_t note_mtime = 0;
             struct Interrupted {};
             std::string operation, published;
             pm::vfs::OpResult open_write(const Location&, const WriteOptions& opts, std::string_view,
                                          const OperationContext&) override {
                 ++uploads;
                 operation = opts.operation_id;
+                if (during_upload)
+                    during_upload();
                 std::ifstream in(opts.stage_path, std::ios::binary);
                 published.assign(std::istreambuf_iterator<char>(in), {});
                 if (crash)
                     throw Interrupted{}; // applied, no reply or error handler
                 OpResult out;
-                if (lose_ack)
+                if (conflict_upload)
+                    out.error = Error::make("EEXIST", "stale");
+                else if (lose_ack)
                     out.error = Error::make("ECONNRESET", "commit reply lost");
                 return out;
             }
@@ -692,6 +708,15 @@ BasicTestReport run_basic_tests()
                     out.node.metadata_valid = pm::vfs::META_TYPE;
                     return out;
                 }
+                if (!mirror_path.empty() && loc.path == mirror_path) {
+                    out.node.type = "file";
+                    out.node.size = mirror_size ? mirror_size : mirror_bytes.size();
+                    out.node.mtime = 11;
+                    out.node.metadata_valid = pm::vfs::META_TYPE | pm::vfs::META_SIZE | pm::vfs::META_MTIME;
+                    return out;
+                }
+                if (empty_missing && loc.path == "inbox/ghost.txt")
+                    return out;
                 if (loc.path == "inbox/note.txt") {
                     out.node.type = "file";
                     out.node.size = 9;
@@ -705,21 +730,60 @@ BasicTestReport run_basic_tests()
                                                             const pm::vfs::OperationContext&) override
             {
                 pm::vfs::OpenReadResult out;
+                if (!mirror_path.empty() && loc.path == mirror_path) {
+                    ++seed_opens;
+                    auto file = std::make_shared<pm::vfs::OpenedRead>();
+                    file->size = mirror_size ? mirror_size : mirror_bytes.size();
+                    file->node.type = "file";
+                    auto pos = std::make_shared<std::size_t>();
+                    const auto body = mirror_bytes;
+                    const auto once = short_read;
+                    file->on_seek = [pos](std::uint64_t p) { *pos = static_cast<std::size_t>(p); return true; };
+                    file->on_read = [pos, body, once](void* buf, std::size_t n, pm::vfs::Error& err) {
+                        err = pm::vfs::Error::ok();
+                        if (once) {
+                            if (*pos > 0 || n == 0)
+                                return std::size_t{0};
+                            const auto take = (std::min)(n, std::size_t{1});
+                            if (!body.empty())
+                                std::memcpy(buf, body.data(), take);
+                            *pos += take;
+                            return take;
+                        }
+                        if (*pos >= body.size())
+                            return std::size_t{0};
+                        const auto take = (std::min)(n, body.size() - *pos);
+                        std::memcpy(buf, body.data() + *pos, take);
+                        *pos += take;
+                        return take;
+                    };
+                    out.file = std::move(file);
+                    return out;
+                }
                 if (loc.path != "inbox/note.txt") {
                     out.error = pm::vfs::Error::make("ENOENT", "missing");
                     return out;
                 }
                 auto file = std::make_shared<pm::vfs::OpenedRead>();
-                file->size = 9;
+                const std::string body = note_body.empty() ? std::string("runtimeok") : note_body;
+                file->size = body.size();
                 file->node.type = "file";
+                file->node.mtime = note_mtime;
+                file->node.metadata_valid = pm::vfs::META_TYPE | pm::vfs::META_SIZE;
+                if (note_mtime != 0)
+                    file->node.metadata_valid |= pm::vfs::META_MTIME;
                 ++opens;
                 auto pos = std::make_shared<std::size_t>();
-                file->on_seek = [pos](std::uint64_t p) { *pos = (std::min<std::uint64_t>)(p, 9); return true; };
-                file->on_read = [this, pos](void* buf, std::size_t n, pm::vfs::Error& err) {
+                file->on_seek = [pos, n = body.size()](std::uint64_t p) {
+                    *pos = (std::min<std::uint64_t>)(p, n);
+                    return true;
+                };
+                file->on_read = [this, pos, body](void* buf, std::size_t n, pm::vfs::Error& err) {
                     err = pm::vfs::Error::ok();
-                    static constexpr char kBody[] = "runtimeok";
-                    const std::size_t take = (std::min)(n, sizeof(kBody) - 1 - *pos);
-                    std::memcpy(buf, kBody + *pos, take);
+                    if (*pos >= body.size())
+                        return std::size_t{0};
+                    const std::size_t take = (std::min)(n, body.size() - *pos);
+                    std::memcpy(buf, body.data() + *pos, take);
                     *pos += take;
                     if (during_read)
                         during_read();
@@ -728,6 +792,23 @@ BasicTestReport run_basic_tests()
                     return take;
                 };
                 out.file = std::move(file);
+                return out;
+            }
+            [[nodiscard]] pm::vfs::OpResult remove(const pm::vfs::Location& loc, bool,
+                                                   const pm::vfs::OperationContext&) override
+            {
+                ++removes;
+                pm::vfs::OpResult out;
+                if (deny_remove) {
+                    out.error = pm::vfs::Error::make("EACCES", "denied");
+                    return out;
+                }
+                if (!mirror_path.empty() && loc.path == mirror_path) {
+                    mirror_path.clear();
+                    mirror_bytes.clear();
+                    return out;
+                }
+                out.error = pm::vfs::Error::make("ENOENT", "missing");
                 return out;
             }
         };
@@ -755,6 +836,94 @@ BasicTestReport run_basic_tests()
                    && std::string(note.bytes.begin(), note.bytes.end()) == "runtimeok",
                status_name(note.status));
 
+        {
+            const auto opens_before = backend->opens;
+            runtime_content->enable_writes(fixture.path / "journal-sibling-read");
+            ContentCommit owner;
+            owner.create_only = true;
+            const char extra[] = "zz";
+            const auto staged = runtime_content->write("vfs://home/inbox/other.bin", 0, extra, 2, owner);
+            const auto flushed = runtime_content->flush("vfs://home/inbox/other.bin", owner);
+            const auto again = live.read("Cloud/home/inbox/note.txt", 0, 64);
+            expect(checks, "sibling_flush_keeps_the_read",
+                   staged.status == DriveStatus::Ok && flushed.status == DriveStatus::Ok
+                       && again.status == DriveStatus::Ok
+                       && std::string(again.bytes.begin(), again.bytes.end()) == "runtimeok"
+                       && backend->opens == opens_before,
+                   status_name(again.status));
+        }
+
+        {
+            std::mutex gate_mu;
+            std::condition_variable gate_cv;
+            bool entered = false;
+            bool release = false;
+            backend->during_upload = [&] {
+                std::unique_lock lock(gate_mu);
+                entered = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&] { return release; });
+            };
+            std::atomic<bool> read_ok{false};
+            std::thread upload([&] {
+                ContentCommit owner;
+                owner.create_only = true;
+                const char extra[] = "qq";
+                (void)runtime_content->write("vfs://home/inbox/blocked.bin", 0, extra, 2, owner);
+                (void)runtime_content->flush("vfs://home/inbox/blocked.bin", owner);
+            });
+            {
+                std::unique_lock lock(gate_mu);
+                gate_cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
+            }
+            std::thread reader([&] {
+                const auto again = live.read("Cloud/home/inbox/note.txt", 0, 64);
+                read_ok = again.status == DriveStatus::Ok
+                    && std::string(again.bytes.begin(), again.bytes.end()) == "runtimeok";
+            });
+            const auto started = std::chrono::steady_clock::now();
+            while (!read_ok.load()
+                   && std::chrono::steady_clock::now() - started < std::chrono::seconds(2))
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const bool finished_during_upload = read_ok.load();
+            {
+                std::lock_guard lock(gate_mu);
+                release = true;
+            }
+            gate_cv.notify_all();
+            upload.join();
+            reader.join();
+            backend->during_upload = {};
+            expect(checks, "upload_does_not_block_another_read",
+                   entered && finished_during_upload);
+        }
+
+        {
+            ContentCommit owner;
+            owner.create_only = true;
+            const char mine[] = "mine";
+            const auto staged = runtime_content->write(
+                "vfs://home/inbox/pending-b.txt", 0, mine, 4, owner);
+            const auto renamed = runtime_content->rename(
+                "vfs://home/inbox/note.txt", "vfs://home/inbox/pending-b.txt", false);
+            const auto body = runtime_content->read("vfs://home/inbox/pending-b.txt", 0, 4);
+            expect(checks, "pending_dest_blocks_rename",
+                   staged.status == DriveStatus::Ok
+                   && renamed.status == DriveStatus::Conflict
+                   && renamed.detail == "pending destination"
+                   && body.status == DriveStatus::Ok
+                   && std::string(body.bytes.begin(), body.bytes.end()) == "mine",
+                   renamed.detail);
+        }
+        {
+            backend->empty_missing = true;
+            ContentCommit owner;
+            owner.create_only = true;
+            const auto created = runtime_content->create_file("vfs://home/inbox/ghost.txt", true);
+            expect(checks, "empty_stat_is_missing", created.status == DriveStatus::Ok, created.detail);
+            backend->empty_missing = false;
+        }
+
         backend->interrupt_read = true;
         const auto broken = live.read("Cloud/home/inbox/note.txt", 3, 3);
         expect(checks, "range_disconnect_discards_partial", broken.status == DriveStatus::NotConnected
@@ -770,6 +939,28 @@ BasicTestReport run_basic_tests()
         expect(checks, "range_reconnect_uses_fresh_stream", backend->opens == 3
                && resumed.status == DriveStatus::Ok && !resumed.eof
                && std::string(resumed.bytes.begin(), resumed.bytes.end()) == "tim");
+
+        {
+            RuntimeDriveContent reader(runtime);
+            backend->note_mtime = 4;
+            backend->note_body = "AAAAAAAAA";
+            ContentReadHints hint;
+            hint.known_mtime_ms = 4;
+            const auto opens_before = backend->opens;
+            const auto first = reader.read("vfs://home/inbox/note.txt", 0, 9, hint);
+            backend->note_body = "BBBBBBBBB";
+            backend->note_mtime = 9;
+            hint.known_mtime_ms = 9;
+            const auto second = reader.read("vfs://home/inbox/note.txt", 0, 9, hint);
+            expect(checks, "cache_hint_reopens",
+                   first.status == DriveStatus::Ok && second.status == DriveStatus::Ok
+                       && std::string(first.bytes.begin(), first.bytes.end()) == "AAAAAAAAA"
+                       && std::string(second.bytes.begin(), second.bytes.end()) == "BBBBBBBBB"
+                       && backend->opens == opens_before + 2,
+                   std::to_string(backend->opens));
+            backend->note_body.clear();
+            backend->note_mtime = 0;
+        }
 
         for (int fault = 0; fault != 3; ++fault) {
             const auto cfg = fixture.path / ("journal-" + std::to_string(fault));
@@ -835,6 +1026,228 @@ BasicTestReport run_basic_tests()
             }
             expect(checks, "destination_one_commit_exact_binary", backend->uploads == count + 1
                    && backend->published == payload && backend->operation == operation);
+        }
+        backend->lose_ack = false;
+        backend->crash = false;
+        {
+            const auto cfg = fixture.path / "journal-same-length";
+            const auto layout = DriveWriteLayout::under(cfg);
+            const std::string uri = "vfs://home/inbox/same.bin";
+            const std::string staged("BBBB");
+            backend->lose_ack = true;
+            {
+                RuntimeDriveContent before(runtime);
+                before.enable_writes(cfg);
+                ContentCommit owner;
+                owner.create_only = true;
+                expect(checks, "same_length_stage_written",
+                       before.write(uri, 0, staged.data(), staged.size(), owner).status == DriveStatus::Ok);
+                expect(checks, "same_length_reply_lost",
+                       before.flush(uri, owner).status == DriveStatus::NotConnected);
+            }
+            backend->lose_ack = false;
+            backend->mirror_path = "inbox/same.bin";
+            backend->mirror_bytes = "AAAA";
+            backend->mirror_size = 0;
+            RuntimeDriveContent after(runtime);
+            after.enable_writes(cfg);
+            const auto again = after.flush(uri);
+            const auto issues = scan_write_issues(layout);
+            std::string kept;
+            if (!issues.empty()) {
+                std::ifstream in(layout.cache_write / (issues[0].operation_id + ".stage"), std::ios::binary);
+                kept.assign(std::istreambuf_iterator<char>(in), {});
+            }
+            expect(checks, "same_length_is_not_a_receipt",
+                   again.status == DriveStatus::Conflict && kept == staged && issues.size() == 1
+                   && issues[0].state == WriteState::CommitUnknown);
+            backend->mirror_path.clear();
+        }
+        {
+            const auto cfg = fixture.path / "journal-short";
+            const std::string uri = "vfs://home/inbox/short.bin";
+            backend->mirror_path = "inbox/short.bin";
+            backend->mirror_bytes = "ABCDEFGH";
+            backend->mirror_size = 0;
+            backend->short_read = true;
+            backend->seed_opens = 0;
+            RuntimeDriveContent writer(runtime);
+            writer.enable_writes(cfg);
+            ContentCommit owner;
+            owner.expected.size = 8;
+            owner.expected.size_known = true;
+            owner.expected.mtime_ms = 11;
+            owner.expected.mtime_known = true;
+            const auto wrote = writer.write(uri, 0, "Z", 1, owner);
+            expect(checks, "short_seed_is_not_an_edit",
+                   wrote.status == DriveStatus::NotConnected && wrote.detail == "short read"
+                   && backend->seed_opens == 1 && scan_write_issues(DriveWriteLayout::under(cfg)).empty());
+            backend->short_read = false;
+        }
+        {
+            const auto cfg = fixture.path / "journal-truncate";
+            const std::string uri = "vfs://home/inbox/big.bin";
+            backend->mirror_path = "inbox/big.bin";
+            backend->mirror_bytes = "x";
+            backend->mirror_size = 65ull * 1024ull * 1024ull + 1ull;
+            backend->seed_opens = 0;
+            RuntimeDriveContent writer(runtime);
+            writer.enable_writes(cfg);
+            ContentCommit owner;
+            owner.expected.size = backend->mirror_size;
+            owner.expected.size_known = true;
+            owner.expected.mtime_ms = 11;
+            owner.expected.mtime_known = true;
+            const auto sized = writer.set_size(uri, 0, owner);
+            const auto body = writer.read(uri, 0, 8);
+            expect(checks, "truncate_skips_the_remote_read",
+                   sized.status == DriveStatus::Ok && backend->seed_opens == 0
+                   && body.status == DriveStatus::Ok && body.bytes.empty());
+        }
+        {
+            const auto cfg = fixture.path / "journal-shrink";
+            const std::string uri = "vfs://home/inbox/shrink.bin";
+            backend->mirror_path = "inbox/shrink.bin";
+            backend->mirror_bytes = "ABCDEFGH";
+            backend->mirror_size = 0;
+            backend->seed_opens = 0;
+            RuntimeDriveContent writer(runtime);
+            writer.enable_writes(cfg);
+            ContentCommit owner;
+            owner.expected.size = 8;
+            owner.expected.size_known = true;
+            owner.expected.mtime_ms = 11;
+            owner.expected.mtime_known = true;
+            const auto sized = writer.set_size(uri, 5, owner);
+            const auto body = writer.read(uri, 0, 8);
+            expect(checks, "shrink_keeps_the_prefix",
+                   sized.status == DriveStatus::Ok && backend->seed_opens == 1
+                   && body.status == DriveStatus::Ok
+                   && std::string(body.bytes.begin(), body.bytes.end()) == "ABCDE",
+                   sized.detail);
+            backend->mirror_path.clear();
+        }
+        {
+            const auto cfg = fixture.path / "journal-cap";
+            const std::string uri = "vfs://home/inbox/over.bin";
+            backend->mirror_path = "inbox/over.bin";
+            backend->mirror_bytes = "x";
+            backend->mirror_size = 65ull * 1024ull * 1024ull + 1ull;
+            backend->seed_opens = 0;
+            RuntimeDriveContent writer(runtime);
+            writer.enable_writes(cfg);
+            ContentCommit owner;
+            owner.expected.size = backend->mirror_size;
+            owner.expected.size_known = true;
+            owner.expected.mtime_ms = 11;
+            owner.expected.mtime_known = true;
+            const auto wrote = writer.write(uri, 0, "Z", 1, owner);
+            expect(checks, "seed_cap_is_not_offline",
+                   wrote.status == DriveStatus::TooLarge
+                   && wrote.detail == "seed exceeds 64 MiB P1 cap" && backend->seed_opens == 0
+                   && scan_write_issues(DriveWriteLayout::under(cfg)).empty());
+        }
+        {
+            const auto cfg = fixture.path / "journal-conflict-delete";
+            const std::string uri = "vfs://home/inbox/conflict.bin";
+            backend->mirror_path = "inbox/conflict.bin";
+            backend->mirror_bytes = "AAAAAAAA";
+            backend->mirror_size = 0;
+            backend->conflict_upload = true;
+            backend->removes = 0;
+            RuntimeDriveContent writer(runtime);
+            writer.enable_writes(cfg);
+            ContentCommit owner;
+            owner.expected.size = 8;
+            owner.expected.size_known = true;
+            owner.expected.mtime_ms = 11;
+            owner.expected.mtime_known = true;
+            const auto staged = writer.write(uri, 0, "BBBB", 4, owner);
+            const auto flushed = writer.flush(uri, owner);
+            const auto removed = writer.remove(uri);
+            const auto kept = writer.read(uri, 0, 4);
+            expect(checks, "conflict_delete_keeps_both",
+                   staged.status == DriveStatus::Ok
+                   && flushed.status == DriveStatus::Conflict
+                   && removed.status == DriveStatus::Conflict
+                   && removed.detail == "unresolved stage"
+                   && backend->removes == 0
+                   && kept.status == DriveStatus::Ok
+                   && std::string(kept.bytes.begin(), kept.bytes.end()) == "BBBB",
+                   removed.detail);
+            backend->conflict_upload = false;
+            backend->mirror_path.clear();
+        }
+        {
+            const auto cfg = fixture.path / "journal-keep";
+            const std::string uri = "vfs://home/inbox/keep.bin";
+            backend->mirror_path = "inbox/keep.bin";
+            backend->mirror_bytes = "AAAA";
+            backend->mirror_size = 0;
+            backend->seed_opens = 0;
+            backend->deny_remove = true;
+            backend->removes = 0;
+            RuntimeDriveContent writer(runtime);
+            writer.enable_writes(cfg);
+            ContentCommit owner;
+            owner.expected.size = 4;
+            owner.expected.size_known = true;
+            owner.expected.mtime_ms = 11;
+            owner.expected.mtime_known = true;
+            expect(checks, "denied_delete_keeps_a_seed",
+                   writer.write(uri, 0, "BBBB", 4, owner).status == DriveStatus::Ok);
+            const auto denied = writer.remove(uri);
+            const auto body = writer.read(uri, 0, 8);
+            expect(checks, "denied_delete_keeps_the_edit",
+                   denied.status == DriveStatus::AccessDenied && backend->removes == 1
+                   && backend->mirror_path == "inbox/keep.bin"
+                   && std::string(body.bytes.begin(), body.bytes.end()) == "BBBB");
+            backend->deny_remove = false;
+        }
+        {
+            const auto cfg = fixture.path / "journal-local-create";
+            const std::string uri = "vfs://home/inbox/fresh.bin";
+            backend->mirror_path.clear();
+            backend->removes = 0;
+            RuntimeDriveContent writer(runtime);
+            writer.enable_writes(cfg);
+            ContentCommit owner;
+            owner.create_only = true;
+            expect(checks, "unpublished_create_stages",
+                   writer.write(uri, 0, "zz", 2, owner).status == DriveStatus::Ok);
+            const auto gone = writer.remove(uri);
+            expect(checks, "unpublished_create_is_local",
+                   gone.status == DriveStatus::Ok && backend->removes == 0
+                   && scan_write_issues(DriveWriteLayout::under(cfg)).empty());
+        }
+        {
+            const auto cfg = fixture.path / "journal-damaged";
+            const auto layout = DriveWriteLayout::under(cfg);
+            std::string err;
+            expect(checks, "damaged_layout", layout.ensure(err), err);
+            JournalRecord seed;
+            seed.uri = "vfs://home/inbox/good.bin";
+            seed.create_only = true;
+            const auto good = WriteStage::create(layout, std::move(seed), err);
+            expect(checks, "damaged_sibling_stages", good.has_value(), err);
+            const std::string bad_id = "abcdef0123456789abcdef0123456789";
+            const auto bad_path = layout.journal_pending / (bad_id + ".json");
+            {
+                std::ofstream out(bad_path, std::ios::binary | std::ios::trunc);
+                out << "{\"schema_version\":2,\"operation_id\":\"" << bad_id
+                    << "\",\"uri\":\"vfs://home/inbox/bad.bin\",\"state\":\"dirty\","
+                    << "\"opened\":{\"size_known\":true,\"expected_exists\":true}}\n";
+            }
+            bool saw_good = false;
+            bool saw_bad = false;
+            for (const auto& stage : load_recoverable_stages(layout)) {
+                if (stage.record().uri.find("good.bin") != std::string::npos)
+                    saw_good = true;
+                if (stage.record().uri.find("bad.bin") != std::string::npos)
+                    saw_bad = true;
+            }
+            expect(checks, "damaged_journal_is_skipped",
+                   saw_good && !saw_bad && fs::is_regular_file(bad_path));
         }
         const auto tree = make_temp_tree(fixture.path);
         local->bind("vfs://home", tree / "cms");
@@ -910,6 +1323,15 @@ BasicTestReport run_basic_tests()
         const auto flushed = content->flush("vfs://home/inbox/new.txt");
         expect(checks, "local_flush", flushed.status == DriveStatus::Ok, flushed.detail);
         expect(checks, "local_on_disk", fs::exists(tree / "cms" / "inbox" / "new.txt", ec));
+        {
+            const auto note_path = tree / "cms" / "inbox" / "note.txt";
+            const auto before = fs::file_size(note_path, ec);
+            const auto sized = content->set_size("vfs://home/inbox/note.txt", 0);
+            const auto staged = content->read("vfs://home/inbox/note.txt", 0, 16);
+            expect(checks, "local_truncate_skips_the_copy",
+                   sized.status == DriveStatus::Ok && !ec && before > 0
+                   && fs::file_size(note_path, ec) == before && staged.bytes.empty());
+        }
 
         // Durable stage recovery: crash after write, before flush → reopen stages.
         {

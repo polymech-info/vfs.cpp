@@ -23,6 +23,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <nlohmann/json.hpp>
 #include "string/string_utils.hpp"
 
@@ -199,9 +201,43 @@ void task_write(const Job& job)
     }
 }
 
+struct DoneMark {
+    std::string dest;
+    bool size_known = false;
+    std::uint64_t size = 0;
+    bool mtime_known = false;
+    std::int64_t mtime = 0;
+    bool dest_size_known = false;
+    std::uint64_t dest_size = 0;
+};
+
+enum class Hold { Keep, Redo, Unavailable };
+
+Hold completion_holds(const std::string& src, const DoneMark& mark)
+{
+    const auto source = dest_stat(src);
+    if (!source)
+        return Hold::Unavailable;
+    if (source->exists && !source->is_dir && !source->is_link) {
+        if (mark.size_known && (!source->size_known || source->size != mark.size))
+            return Hold::Redo;
+        if (mark.mtime_known && source->mtime != mark.mtime)
+            return Hold::Redo;
+    }
+    if (mark.dest.empty() || !mark.dest_size_known)
+        return Hold::Redo;
+    const auto dest = dest_stat(mark.dest);
+    if (!dest)
+        return Hold::Unavailable;
+    if (!dest->exists || dest->is_dir || !dest->size_known || dest->size != mark.dest_size)
+        return Hold::Redo;
+    return Hold::Keep;
+}
+
 struct TaskLog {
     media::fs::Journal journal;
     std::vector<std::string> done;
+    std::unordered_map<std::string, DoneMark> marks;
     bool damaged = false;
     std::atomic<int> flushing{0};
     std::atomic<bool> retired{false};
@@ -230,8 +266,18 @@ std::shared_ptr<TaskLog> task_log(const Job& job)
         created->damaged = true;
     } else {
         created->done.reserve(state.entries.size());
-        for (const auto& row : state.entries)
+        for (const auto& row : state.entries) {
             created->done.push_back(row.first);
+            DoneMark mark;
+            mark.dest = row.second.dest;
+            mark.size_known = row.second.src.size_known;
+            mark.size = row.second.src.size;
+            mark.mtime_known = row.second.src.mtime_known;
+            mark.mtime = row.second.src.mtime;
+            mark.dest_size_known = row.second.dst.size_known;
+            mark.dest_size = row.second.dst.size;
+            created->marks.emplace(row.first, std::move(mark));
+        }
     }
     slot = std::move(created);
     return slot;
@@ -250,15 +296,27 @@ bool task_baseline(const Job& job, std::vector<std::string>& done, std::string& 
     return true;
 }
 
-void task_note(const Job& job, const std::string& path, std::uint64_t size)
+void task_note(const Job& job, const std::string& path, const std::string& dest,
+               const SourceIdentity& transferred, std::uint64_t dest_bytes, bool dest_known)
 {
     const auto log = task_log(job);
     if (!log || log->damaged || log->retired.load())
         return;
-    media::fs::JournalSide side;
-    side.size_known = true;
-    side.size = size;
-    log->journal.put(path, side, side);
+    media::fs::JournalSide src;
+    if (transferred.ok && transferred.size_known) {
+        src.size_known = true;
+        src.size = transferred.size;
+    }
+    if (transferred.ok && transferred.mtime_known) {
+        src.mtime_known = true;
+        src.mtime = transferred.mtime;
+    }
+    media::fs::JournalSide dst;
+    if (dest_known) {
+        dst.size_known = true;
+        dst.size = dest_bytes;
+    }
+    log->journal.put(path, src, dst, dest);
 }
 
 void task_flush_log(const std::shared_ptr<TaskLog>& log, bool durable)
@@ -505,12 +563,19 @@ bool Queue::remove_source(
     std::uint64_t id,
     const std::string& src,
     const std::string& dest,
-    bool leftover_ok)
+    bool leftover_ok,
+    const SourceIdentity& expected)
 {
     for (;;) {
         if (!checkpoint(job, id)) {
             if (job.error.empty())
                 job.error = "The copy finished. The source was kept.";
+            return false;
+        }
+        if (expected.ok && !same_source(expected, source_identity(src))) {
+            job.state = State::Failed;
+            job.error = "The source changed during the copy. Both files were kept.";
+            note_node(job, NodeStatus::Failed, src, dest, Issue::Failed);
             return false;
         }
         const auto gone = remove_uri(src);
@@ -673,7 +738,7 @@ void Queue::load_saved()
                         damaged = true;
                     } else {
                         job.done_src = std::move(baseline);
-                        job.progress.files_done = job.done_src.size();
+                        job.progress.files_done = 0;
                     }
                 }
                 if (damaged) {
@@ -1138,78 +1203,84 @@ void Queue::worker_loop()
                     return;
                 continue;
             }
-            if (!m_stop && m_running.size() >= 4) {
-                m_cv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
-                    return m_stop;
-                });
-                continue;
-            }
-            id = m_pending.front();
-            m_pending.pop_front();
-            const auto chosen = m_jobs.find(id);
-            if (chosen != m_jobs.end()) {
+            const auto can_start = [&](std::uint64_t candidate) {
+                if (m_running.size() >= 4)
+                    return false;
+                const auto chosen = m_jobs.find(candidate);
+                if (chosen == m_jobs.end())
+                    return true;
                 const Op op = chosen->second.op;
                 const std::uint64_t batch = chosen->second.batch;
-                // Multi-select copy/move/delete → one job per path, same batch.
-                // Run those rows one-by-one; unrelated batches may still overlap.
                 if (batch != 0
                     && (op == Op::Copy || op == Op::Move || op == Op::Delete)) {
-                    bool sibling_running = false;
                     for (std::uint64_t rid : m_running) {
-                        if (rid == id)
+                        if (rid == candidate)
                             continue;
                         const auto other = m_jobs.find(rid);
-                        if (other != m_jobs.end() && other->second.batch == batch) {
-                            sibling_running = true;
-                            break;
-                        }
-                    }
-                    if (sibling_running) {
-                        m_pending.push_back(id);
-                        m_cv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
-                            return m_stop;
-                        });
-                        continue;
+                        if (other != m_jobs.end() && other->second.batch == batch)
+                            return false;
                     }
                 }
-                if (chosen->second.policy.wait_for_others) {
-                    bool blocked = false;
-                    for (const auto& row : m_jobs) {
-                        if (row.first == id)
-                            continue;
-                        const Op rowOp = row.second.op;
-                        if (rowOp != Op::Copy && rowOp != Op::Move && rowOp != Op::Delete)
-                            continue;
-                        const State state = row.second.state;
-                        if (state == State::Running
-                            || state == State::Paused
-                            || state == State::PausedForConflict
-                            || m_running.count(row.first) != 0) {
-                            blocked = true;
-                            break;
-                        }
-                    }
-                    if (!blocked) {
-                        for (std::uint64_t pending_id : m_pending) {
-                            const auto pending = m_jobs.find(pending_id);
-                            if (pending == m_jobs.end() || pending->second.policy.wait_for_others)
-                                continue;
-                            const Op rowOp = pending->second.op;
-                            if (rowOp == Op::Copy || rowOp == Op::Move || rowOp == Op::Delete) {
-                                blocked = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (blocked) {
-                        m_pending.push_back(id);
-                        m_cv.wait_for(lock, std::chrono::milliseconds(200), [&]() {
-                            return m_stop;
-                        });
+                if (!chosen->second.policy.wait_for_others)
+                    return true;
+                for (const auto& row : m_jobs) {
+                    if (row.first == candidate)
                         continue;
-                    }
+                    const Op rowOp = row.second.op;
+                    if (rowOp != Op::Copy && rowOp != Op::Move && rowOp != Op::Delete)
+                        continue;
+                    const State state = row.second.state;
+                    if (state == State::Running || state == State::Paused
+                        || state == State::PausedForConflict
+                        || m_running.count(row.first) != 0)
+                        return false;
+                }
+                for (std::uint64_t pending_id : m_pending) {
+                    if (pending_id == candidate)
+                        continue;
+                    const auto pending = m_jobs.find(pending_id);
+                    if (pending == m_jobs.end() || pending->second.policy.wait_for_others)
+                        continue;
+                    const Op rowOp = pending->second.op;
+                    if (rowOp == Op::Copy || rowOp == Op::Move || rowOp == Op::Delete)
+                        return false;
+                }
+                return true;
+            };
+            const auto any_runnable = [&] {
+                for (std::uint64_t candidate : m_pending) {
+                    if (can_start(candidate))
+                        return true;
+                }
+                return false;
+            };
+            auto flush_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+            while (!any_runnable()) {
+                if (m_pending.empty())
+                    break;
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= flush_at) {
+                    lock.unlock();
+                    task_flush_due(false);
+                    lock.lock();
+                    flush_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+                    continue;
+                }
+                m_cv.wait_until(lock, flush_at, [&] { return any_runnable(); });
+            }
+            if (m_pending.empty())
+                continue;
+            auto picked = m_pending.end();
+            for (auto it = m_pending.begin(); it != m_pending.end(); ++it) {
+                if (can_start(*it)) {
+                    picked = it;
+                    break;
                 }
             }
+            if (picked == m_pending.end())
+                continue;
+            id = *picked;
+            m_pending.erase(picked);
             // Reserve before releasing the lock so shutdown cannot race spawn.
             m_running.insert(id);
         }
@@ -1222,7 +1293,7 @@ Decision Queue::wait_decision(std::uint64_t id, Conflict conflict)
 {
     std::unique_lock lock(m_mu);
     auto it = m_jobs.find(id);
-    if (it == m_jobs.end())
+    if (it == m_jobs.end() || m_stop || it->second.state == State::Cancelled)
         return Decision::Cancel;
     it->second.state = State::PausedForConflict;
     it->second.conflict = std::move(conflict);
@@ -1230,6 +1301,9 @@ Decision Queue::wait_decision(std::uint64_t id, Conflict conflict)
     emit_unlocked(it->second);
     m_cv.wait(lock, [&]() {
         if (m_stop)
+            return true;
+        it = m_jobs.find(id);
+        if (it == m_jobs.end() || it->second.state == State::Cancelled)
             return true;
         const auto wait = m_decision_waits.find(id);
         return wait != m_decision_waits.end() && wait->second.have;
@@ -1240,6 +1314,8 @@ Decision Queue::wait_decision(std::uint64_t id, Conflict conflict)
         decision = wait->second.decision;
     m_decision_waits.erase(id);
     it = m_jobs.find(id);
+    if (it != m_jobs.end() && it->second.state == State::Cancelled)
+        decision = Decision::Cancel;
     if (it != m_jobs.end()) {
         if (it->second.state == State::Cancelled || decision == Decision::Cancel)
             it->second.state = State::Cancelled;
@@ -1630,7 +1706,8 @@ void Queue::run_delete(Job& job, std::uint64_t id)
             }
             return false;
         }
-        if (!st->exists || !st->is_dir)
+        // A link is a leaf, even when it is also tagged as a directory.
+        if (!st->exists || !st->is_dir || st->is_link)
             return true;
         for (;;) {
             std::error_code ec;
@@ -1676,7 +1753,7 @@ void Queue::run_delete(Job& job, std::uint64_t id)
         const auto st = dest_stat(path);
         if (!st || !st->exists)
             return true;
-        if (!st->is_dir)
+        if (!st->is_dir || st->is_link)
             return erase(path, false);
         std::error_code ec;
         try {
@@ -1722,8 +1799,10 @@ void Queue::run_delete(Job& job, std::uint64_t id)
             return true;
         const Kind kind = classify(path);
         if (kind != Kind::None) {
-            if (job.filter.mask != pm::filters::MaskKind::None
-                || job.filter.use_npmignore
+            // Gitignore cannot be read on a remote folder. The selected URI is
+            // the object. Include, exclude, and extra ignore files still need
+            // a local walk, so those stay refused.
+            if (job.filter.use_npmignore
                 || job.filter.use_dockerignore
                 || job.filter.use_dotignore
                 || !job.filter.rules.empty()
@@ -1732,9 +1811,9 @@ void Queue::run_delete(Job& job, std::uint64_t id)
                 fail(path, "Delete masks apply to local folders.");
                 return false;
             }
-            return erase(path, st->is_dir);
+            return erase(path, st->is_dir && !st->is_link);
         }
-        const FilterChoice choice = filter_choice(path, st->is_dir, job.filter);
+        const FilterChoice choice = filter_choice(path, st->is_dir && !st->is_link, job.filter);
         const bool plain = job.filter.mask == pm::filters::MaskKind::None
             && job.filter.include.empty()
             && job.filter.exclude.empty();
@@ -1744,7 +1823,7 @@ void Queue::run_delete(Job& job, std::uint64_t id)
             && !job.filter.use_npmignore
             && !job.filter.use_dockerignore
             && !job.filter.use_dotignore;
-        if (!st->is_dir)
+        if (!st->is_dir || st->is_link)
             return choice.take ? erase(path, false) : true;
         if (!choice.descend && !choice.take)
             return true;
@@ -2323,6 +2402,18 @@ void Queue::run_job(std::uint64_t id)
             }
         }
 
+        std::unordered_map<std::string, DoneMark> restored;
+        if (const auto log = task_log(job))
+            restored = log->marks;
+        std::unordered_set<std::string> done_fast;
+        job.done_src.clear();
+        job.progress.files_done = 0;
+        {
+            std::lock_guard lock(m_mu);
+            auto it = m_jobs.find(id);
+            if (it != m_jobs.end())
+                it->second.done_src.clear();
+        }
         for (const auto& node : nodes) {
             if (!checkpoint(job, id))
                 break;
@@ -2356,8 +2447,34 @@ void Queue::run_job(std::uint64_t id)
                     break;
                 continue;
             }
-            if (source_done(job, node.src))
+            if (done_fast.count(node.src) != 0)
                 continue;
+            if (const auto mark = restored.find(node.src); mark != restored.end()) {
+                const Hold hold = completion_holds(node.src, mark->second);
+                if (hold == Hold::Keep) {
+                    job.done_src.push_back(node.src);
+                    done_fast.insert(node.src);
+                    job.progress.files_done++;
+                    std::lock_guard lock(m_mu);
+                    auto it = m_jobs.find(id);
+                    if (it != m_jobs.end()) {
+                        it->second.done_src.push_back(node.src);
+                        it->second.progress.files_done = job.progress.files_done;
+                    }
+                    continue;
+                }
+                if (hold == Hold::Unavailable
+                    || job.strategy == ConflictStrategy::Append
+                    || job.strategy == ConflictStrategy::Reget) {
+                    job.state = State::Paused;
+                    job.pause_requested = true;
+                    job.error = hold == Hold::Unavailable
+                        ? "Could not check a file that was already copied."
+                        : "A partly copied file changed. It was not appended again.";
+                    break;
+                }
+                restored.erase(mark);
+            }
 
             std::string dest_file = node.dest;
             job.progress.file_name = leaf_name(node.src);
@@ -2396,18 +2513,25 @@ void Queue::run_job(std::uint64_t id)
 
             CopyWriteMode write_mode = CopyWriteMode::Create;
             if (dest && dest->exists) {
-                if (dest->is_dir && !node.is_dir) {
+                bool skip_node = false;
+                while (dest && dest->exists && dest->is_dir && !node.is_dir) {
                     const std::string detail = "Cannot overwrite directory.";
                     const IoAction action = ask_io(
                         job, id, Issue::PathInvalid, node.src, dest_file, detail);
                     note_io(job, action, node.src, dest_file, Issue::PathInvalid);
-                    if (action == IoAction::Skip) {
-                        job.progress.files_skipped++;
+                    if (action == IoAction::Retry) {
+                        dest = dest_stat(dest_file);
                         continue;
                     }
+                    if (action == IoAction::Skip)
+                        skip_node = true;
                     break;
                 }
-
+                if (skip_node)
+                    continue;
+                if (dest && dest->exists && dest->is_dir && !node.is_dir)
+                    break;
+                if (dest && dest->exists) {
                 ConflictStrategy decision = job.strategy;
                 if (job.mode == ConflictMode::Manual
                     && job.strategy != ConflictStrategy::Overwrite
@@ -2451,6 +2575,10 @@ void Queue::run_job(std::uint64_t id)
                             job.strategy = it->second.strategy;
                     }
                     if (!apply_decision(job, chosen, dest_file)) {
+                        if (chosen == Decision::SkipAll) {
+                            std::lock_guard lock(m_mu);
+                            spread_batch(job);
+                        }
                         job.progress.files_skipped++;
                         note_node(
                             job,
@@ -2502,7 +2630,10 @@ void Queue::run_job(std::uint64_t id)
                         job.progress.files_skipped++;
                         note_node(job, NodeStatus::Skipped, node.src, dest_file, Issue::Exists);
                         job.done_src.push_back(node.src);
-                        task_note(job, node.src, node.size);
+                        done_fast.insert(node.src);
+                        const auto seen = source_identity(node.src);
+                        const bool sized = dest && dest->size_known;
+                        task_note(job, node.src, dest_file, seen, sized ? dest->size : 0, sized);
                         continue;
                     }
                 }
@@ -2530,12 +2661,14 @@ void Queue::run_job(std::uint64_t id)
                     note_node(job, NodeStatus::Failed, node.src, dest_file, Issue::Failed);
                     break;
                 }
+                }
             }
 
             Result<Receipt> copied;
             bool copied_ok = false;
+            const SourceIdentity transferred = source_identity(node.src);
             const SourceIdentity before = (job.op == Op::Move && !node.is_dir)
-                ? source_identity(node.src)
+                ? transferred
                 : SourceIdentity{};
             for (;;) {
                 copied = copy_file(
@@ -2610,16 +2743,19 @@ void Queue::run_job(std::uint64_t id)
                     note_node(job, NodeStatus::Failed, node.src, dest_file, Issue::Failed);
                     break;
                 }
-                if (!remove_source(job, id, node.src, dest_file, false))
+                if (!remove_source(job, id, node.src, dest_file, false, after))
                     break;
             }
             job.done_src.push_back(node.src);
-            task_note(job, node.src, node.size);
+            done_fast.insert(node.src);
+            const auto placed = dest_stat(dest_file);
+            const std::uint64_t dest_bytes = placed && placed->size_known ? placed->size : copied->bytes;
+            task_note(job, node.src, dest_file, transferred, dest_bytes, true);
             {
                 std::lock_guard lock(m_mu);
                 auto it = m_jobs.find(id);
                 if (it != m_jobs.end()) {
-                    it->second.done_src = job.done_src;
+                    it->second.done_src.push_back(node.src);
                     it->second.progress = job.progress;
                 }
             }

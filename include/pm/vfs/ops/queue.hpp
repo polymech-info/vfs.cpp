@@ -1,5 +1,6 @@
 #pragma once
 
+#include <pm/vfs/ops/copy.hpp>
 #include <pm/vfs/ops/job.hpp>
 
 #include <atomic>
@@ -77,7 +78,8 @@ private:
         std::uint64_t id,
         const std::string& src,
         const std::string& dest,
-        bool leftover_ok);
+        bool leftover_ok,
+        const SourceIdentity& expected = {});
     bool hold_if_paused(Job& job, std::uint64_t id);
     bool checkpoint(Job& job, std::uint64_t id);
     /// Queue row update while a tree is being listed. `count` bumps files_seen.
