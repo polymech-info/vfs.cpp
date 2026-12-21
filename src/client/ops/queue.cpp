@@ -1562,9 +1562,11 @@ void Queue::run_delete(Job& job, std::uint64_t id)
                 return false;
             show_delete(path);
             if (!job.permanent) {
-                const Kind kind = classify(path);
-                if (kind != Kind::None) {
-                    fail(path, "Recycle Bin is only for local files. Enable Delete permanently.");
+                if (!pm::vfs::can_recycle(path)) {
+                    fail(path,
+                         classify(path) != Kind::None
+                             ? "Recycle Bin is only for local files. Enable Delete permanently."
+                             : "Recycle Bin is only supported on Windows. Enable Delete permanently.");
                     return false;
                 }
                 if (!tree) {
@@ -1593,9 +1595,6 @@ void Queue::run_delete(Job& job, std::uint64_t id)
                 }
                 note_ok(path);
                 return true;
-#else
-                fail(path, "Recycle Bin is only supported on Windows. Enable Delete permanently.");
-                return false;
 #endif
             }
             std::error_code ec;

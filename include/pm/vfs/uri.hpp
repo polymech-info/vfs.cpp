@@ -106,6 +106,27 @@ enum class Kind { None, Vfs, Mtp, Ssh, Ftp, Archive };
     return classify(uri) != Kind::None;
 }
 
+/// Recycle Bin is a local Windows Shell operation. vfs, ssh, ftp, mtp, and
+/// archive URIs unlink; the queue refuses recycle for those sources.
+[[nodiscard]] inline bool can_recycle(std::string_view uri) noexcept
+{
+#if defined(_WIN32)
+    return classify(uri) == Kind::None;
+#else
+    (void)uri;
+    return false;
+#endif
+}
+[[nodiscard]] inline bool can_recycle(std::wstring_view uri) noexcept
+{
+#if defined(_WIN32)
+    return classify(uri) == Kind::None;
+#else
+    (void)uri;
+    return false;
+#endif
+}
+
 /// `vfs:` found at the start, or after a slash (`cwd\vfs:\mount\file`).
 /// Returns the index of `v`, or npos.
 template <typename Char>

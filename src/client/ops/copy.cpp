@@ -1394,6 +1394,9 @@ std::string suggest_rename(std::string_view dest_uri)
 
 Result<void> ensure_dir(std::string_view uri)
 {
+    const auto existing = dest_stat(uri);
+    if (existing && existing->exists && existing->is_dir)
+        return {};
     switch (classify(uri)) {
     case Kind::Ssh:
     case Kind::Ftp:
