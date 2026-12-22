@@ -68,7 +68,7 @@ const char* kDefaultExcludes[] = {
 };
 
 bool is_excluded_name(std::string_view name) {
-    if (name.empty() || name[0] == '.') return true;
+    if (name.empty()) return true;
     for (const char* item : kDefaultExcludes)
         if (name == item) return true;
     return false;

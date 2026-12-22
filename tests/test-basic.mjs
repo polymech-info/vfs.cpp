@@ -82,9 +82,9 @@ assert(st.status === 0 && st.json?.name === 'hello.txt' && st.json.size > 0 && s
 
 assert(!names(top).includes('vfs-settings.json'), 'vfs-settings.json is hidden');
 assert(names(top).includes('secret'), 'ordinary browsing does not apply .gitignore');
-assert(!names(top).some((n) => n.startsWith('.')), 'dotfiles are hidden');
+assert(names(top).includes('.gitignore') && names(top).includes('.hidden-file'), 'ordinary dot names are listed');
 const star = vfs(['ls', 'ch1', '--glob', '*']);
-assert(!names(star).includes('.gitignore') && !names(star).includes('.hidden-file') && !names(star).includes('vfs-settings.json'), 'glob * still hides defaults');
+assert(names(star).includes('.gitignore') && names(star).includes('.hidden-file') && !names(star).includes('vfs-settings.json'), 'glob * lists ordinary dot names and still hides defaults');
 const denied = vfs(['read', 'ch1', 'vfs-settings.json']);
 assert(denied.json?.status === 403, 'reading vfs-settings.json is 403');
 

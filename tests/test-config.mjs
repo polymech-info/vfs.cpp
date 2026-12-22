@@ -24,7 +24,6 @@ assert(listed.json.mounts.every((m) => m.path === undefined && m.type === undefi
 const hello = run(['--config', cfg, '--binds', binds, 'ls', 'ch1']);
 assert(hello.status === 0, 'ls ch1 exits 0');
 assert((hello.json?.entries || []).some((e) => e.name === 'hello.txt'), 'fixture hello.txt is listed');
-assert(!(hello.json?.entries || []).some((e) => e.name.startsWith('.')), 'dotfiles stay hidden on the fixture mount');
 
 const root = run(['--config', cfg, '--binds', binds, 'ls', 'root']);
 assert(root.status === 0, 'ls root exits 0');

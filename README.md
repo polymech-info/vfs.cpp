@@ -149,7 +149,7 @@ The same request as a file, passed with `--request`:
 }
 ```
 
-`--include` and `--exclude` take globs (`*`, `**`). Default excludes (dotfiles, `node_modules`, …) apply unless `--no-exclude-default` is set. Copying a directory places its children into the destination, not into `destination/basename`.
+`--include` and `--exclude` take globs (`*`, `**`). Default excludes (`vfs-settings.json`, `.git`, `node_modules`, …) apply unless `--no-exclude-default` is set. Copying a directory places its children into the destination, not into `destination/basename`.
 
 ## Setup: HTTP
 

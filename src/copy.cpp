@@ -53,7 +53,7 @@ bool rel_default_excluded(const std::string& rel) {
 }
 
 bool name_excluded(std::string_view name) {
-    if (name.empty() || name[0] == '.') return true;
+    if (name.empty()) return true;
     static const char* k[] = {
         "vfs-settings.json", "node_modules", ".git", ".svn", ".hg", "Thumbs.db", "desktop.ini",
         ".DS_Store", "__pycache__", ".venv", "venv",
